@@ -1,0 +1,480 @@
+namespace blood_nacha
+
+/// Fixed NACHA record length in ASCII bytes (always `94`).
+pub const RECORD_LEN: u64 = 94
+
+/// Standard NACHA blocking factor (records per block, always `10`).
+pub const BLOCKING_FACTOR: u64 = 10
+
+/// Entry hash modulus (`10^10` — rightmost 10 digits of summed 8-digit RDFI routing numbers).
+pub const ENTRY_HASH_MOD: u64 = 10_000_000_000
+
+/// Maximum single Entry Detail amount in cents (10 ASCII digits: `$99,999,999.99`).
+pub const MAX_ENTRY_AMOUNT_CENTS: u64 = 9_999_999_999
+
+/// Maximum Batch or File Control debit/credit total in cents (12 ASCII digits: `$9,999,999,999.99`).
+pub const MAX_CONTROL_AMOUNT_CENTS: u64 = 999_999_999_999
+
+/// Maximum Batch Count in File Control (6 ASCII digits).
+pub const MAX_BATCH_COUNT: u64 = 999_999
+
+/// Maximum Block Count in File Control (6 ASCII digits).
+pub const MAX_BLOCK_COUNT: u64 = 999_999
+
+/// Maximum Entry/Addenda Count in a single Batch Control (6 ASCII digits).
+pub const MAX_BATCH_ENTRY_ADDENDA_COUNT: u64 = 999_999
+
+/// Maximum Entry/Addenda Count in a File Control (8 ASCII digits).
+pub const MAX_FILE_ENTRY_ADDENDA_COUNT: u64 = 99_999_999
+
+/// Maximum Batch Number (7 ASCII digits, `1..=9_999_999`).
+pub const MAX_BATCH_NUMBER: u64 = 9_999_999
+
+/// Maximum Addenda Sequence Number (4 ASCII digits, `0..=9_999`).
+pub const MAX_ADDENDA_SEQ: u64 = 9_999
+
+/// Maximum Entry Detail Sequence Number (7 ASCII digits, `0..=9_999_999`).
+pub const MAX_ENTRY_DETAIL_SEQ: u64 = 9_999_999
+
+/// Maximum accepted NACHA file size in bytes (`1_045_000` bytes = `1,100` ten-record LF blocks = `11,000` records).
+pub const MAX_NACHA_BYTES: u64 = 1_045_000
+
+/// Recoverable NACHA ACH parsing, validation, and encoding errors.
+@derive(Copy, Eq, Hash, Show)
+pub enum Error {
+    EmptyInput
+    MaxBytesExceeded
+    InvalidRecordLength
+    InvalidLineEnding
+    InvalidRecordType
+    InvalidCharacter
+    FieldTooLong
+    InvalidField
+    InvalidAbaRouting
+    InvalidDate
+    InvalidTime
+    InvalidServiceClass
+    InvalidSecCode
+    InvalidTransactionCode
+    InvalidAddendaType
+    ServiceClassViolation
+    NonZeroPrenoteAmount
+    MissingAddenda
+    UnexpectedAddenda
+    AddendaSequenceMismatch
+    UnexpectedRecordOrder
+    MissingFileControl
+    BatchControlMismatch
+    FileControlMismatch
+    InvalidPadding
+    ControlAmountOverflow
+}
+
+/// NACHA Batch Service Class Code (positions `2..4` in Type `5` and Type `8`).
+@derive(Copy, Eq, Hash, Show)
+pub enum ServiceClass {
+    /// `200` — Mixed debits and credits.
+    Mixed
+    /// `220` — Credits only (forbids debit transaction codes).
+    CreditsOnly
+    /// `225` — Debits only (forbids credit transaction codes).
+    DebitsOnly
+}
+
+/// Returns the 3-character NACHA wire code (`"200"`, `"220"`, or `"225"`).
+pub fn ServiceClass.code(sc: ServiceClass) -> str {
+    match sc {
+        .Mixed => "200"
+        .CreditsOnly => "220"
+        .DebitsOnly => "225"
+    }
+}
+
+/// Parses a 3-character NACHA Service Class Code (`"200"`, `"220"`, `"225"`).
+pub fn ServiceClass.parse(s: str) -> ServiceClass fails { Error } {
+    if s == "200" {
+        ServiceClass.Mixed
+    } else if s == "220" {
+        ServiceClass.CreditsOnly
+    } else if s == "225" {
+        ServiceClass.DebitsOnly
+    } else {
+        fail Error.InvalidServiceClass
+    }
+}
+
+/// NACHA Standard Entry Class (SEC) Code (positions `51..53` in Type `5`).
+@derive(Copy, Eq, Hash, Show)
+pub enum SecCode {
+    /// Prearranged Payment and Deposit Entry.
+    Ppd
+    /// Corporate Credit or Debit Entry.
+    Ccd
+    /// Internet-Initiated/Mobile Entry.
+    Web
+    /// Corporate Trade Exchange.
+    Ctx
+    /// International ACH Transaction.
+    Iat
+    /// Telephone-Initiated Entry.
+    Tel
+    /// Accounts Receivable Entry.
+    Arc
+    /// Point-of-Purchase Entry.
+    Pop
+    /// Re-presented Check Entry.
+    Rck
+    /// Automated Notification of Change.
+    Cor
+}
+
+/// Returns the 3-character uppercase NACHA SEC code.
+pub fn SecCode.code(sec: SecCode) -> str {
+    match sec {
+        .Ppd => "PPD"
+        .Ccd => "CCD"
+        .Web => "WEB"
+        .Ctx => "CTX"
+        .Iat => "IAT"
+        .Tel => "TEL"
+        .Arc => "ARC"
+        .Pop => "POP"
+        .Rck => "RCK"
+        .Cor => "COR"
+    }
+}
+
+/// Parses a 3-character NACHA SEC code.
+pub fn SecCode.parse(s: str) -> SecCode fails { Error } {
+    if s == "PPD" {
+        SecCode.Ppd
+    } else if s == "CCD" {
+        SecCode.Ccd
+    } else if s == "WEB" {
+        SecCode.Web
+    } else if s == "CTX" {
+        SecCode.Ctx
+    } else if s == "IAT" {
+        SecCode.Iat
+    } else if s == "TEL" {
+        SecCode.Tel
+    } else if s == "ARC" {
+        SecCode.Arc
+    } else if s == "POP" {
+        SecCode.Pop
+    } else if s == "RCK" {
+        SecCode.Rck
+    } else if s == "COR" {
+        SecCode.Cor
+    } else {
+        fail Error.InvalidSecCode
+    }
+}
+
+/// NACHA Entry Detail Transaction Code (positions `2..3` in Type `6`).
+@derive(Copy, Eq, Hash, Show)
+pub enum TransactionCode {
+    /// `22` — Automated Deposit (Checking Credit).
+    CheckingCredit
+    /// `23` — Prenotification of Checking Credit (zero dollar).
+    CheckingCreditPrenote
+    /// `24` — Zero-dollar Checking Credit with remittance/addenda.
+    CheckingCreditZeroDollar
+    /// `27` — Automated Payment (Checking Debit).
+    CheckingDebit
+    /// `28` — Prenotification of Checking Debit (zero dollar).
+    CheckingDebitPrenote
+    /// `29` — Zero-dollar Checking Debit with remittance/addenda.
+    CheckingDebitZeroDollar
+    /// `32` — Automated Deposit (Savings Credit).
+    SavingsCredit
+    /// `33` — Prenotification of Savings Credit (zero dollar).
+    SavingsCreditPrenote
+    /// `34` — Zero-dollar Savings Credit with remittance/addenda.
+    SavingsCreditZeroDollar
+    /// `37` — Automated Payment (Savings Debit).
+    SavingsDebit
+    /// `38` — Prenotification of Savings Debit (zero dollar).
+    SavingsDebitPrenote
+    /// `39` — Zero-dollar Savings Debit with remittance/addenda.
+    SavingsDebitZeroDollar
+}
+
+/// Returns the 2-character NACHA wire Transaction Code.
+pub fn TransactionCode.code(tc: TransactionCode) -> str {
+    match tc {
+        .CheckingCredit => "22"
+        .CheckingCreditPrenote => "23"
+        .CheckingCreditZeroDollar => "24"
+        .CheckingDebit => "27"
+        .CheckingDebitPrenote => "28"
+        .CheckingDebitZeroDollar => "29"
+        .SavingsCredit => "32"
+        .SavingsCreditPrenote => "33"
+        .SavingsCreditZeroDollar => "34"
+        .SavingsDebit => "37"
+        .SavingsDebitPrenote => "38"
+        .SavingsDebitZeroDollar => "39"
+    }
+}
+
+/// Parses a 2-character NACHA Transaction Code.
+pub fn TransactionCode.parse(s: str) -> TransactionCode fails { Error } {
+    if s == "22" {
+        TransactionCode.CheckingCredit
+    } else if s == "23" {
+        TransactionCode.CheckingCreditPrenote
+    } else if s == "24" {
+        TransactionCode.CheckingCreditZeroDollar
+    } else if s == "27" {
+        TransactionCode.CheckingDebit
+    } else if s == "28" {
+        TransactionCode.CheckingDebitPrenote
+    } else if s == "29" {
+        TransactionCode.CheckingDebitZeroDollar
+    } else if s == "32" {
+        TransactionCode.SavingsCredit
+    } else if s == "33" {
+        TransactionCode.SavingsCreditPrenote
+    } else if s == "34" {
+        TransactionCode.SavingsCreditZeroDollar
+    } else if s == "37" {
+        TransactionCode.SavingsDebit
+    } else if s == "38" {
+        TransactionCode.SavingsDebitPrenote
+    } else if s == "39" {
+        TransactionCode.SavingsDebitZeroDollar
+    } else {
+        fail Error.InvalidTransactionCode
+    }
+}
+
+/// Returns `true` if this transaction code represents a credit entry (`22`, `23`, `24`, `32`, `33`, `34`).
+pub fn TransactionCode.is_credit(tc: TransactionCode) -> bool {
+    match tc {
+        .CheckingCredit | .CheckingCreditPrenote | .CheckingCreditZeroDollar | .SavingsCredit | .SavingsCreditPrenote | .SavingsCreditZeroDollar => true
+        _ => false
+    }
+}
+
+/// Returns `true` if this transaction code represents a debit entry (`27`, `28`, `29`, `37`, `38`, `39`).
+pub fn TransactionCode.is_debit(tc: TransactionCode) -> bool {
+    !tc.is_credit()
+}
+
+/// Returns `true` if this transaction code is a prenote or zero-dollar entry requiring `amount_cents == 0`.
+pub fn TransactionCode.requires_zero_amount(tc: TransactionCode) -> bool {
+    match tc {
+        .CheckingCreditPrenote | .CheckingCreditZeroDollar | .CheckingDebitPrenote | .CheckingDebitZeroDollar | .SavingsCreditPrenote | .SavingsCreditZeroDollar | .SavingsDebitPrenote | .SavingsDebitZeroDollar => true
+        _ => false
+    }
+}
+
+/// NACHA Addenda Type Code (positions `2..3` in Type `7`).
+@derive(Copy, Eq, Hash, Show)
+pub enum AddendaTypeCode {
+    /// `05` — Payment-related information (PPD, CCD, WEB, CTX, TEL).
+    PaymentRelated
+    /// `98` — Notification of Change (COR / NOC).
+    NotificationOfChange
+    /// `99` — Return / Dishonored Return entry.
+    Return
+}
+
+/// Returns the 2-character NACHA wire Addenda Type Code (`"05"`, `"98"`, or `"99"`).
+pub fn AddendaTypeCode.code(at: AddendaTypeCode) -> str {
+    match at {
+        .PaymentRelated => "05"
+        .NotificationOfChange => "98"
+        .Return => "99"
+    }
+}
+
+/// Parses a 2-character NACHA Addenda Type Code (`"05"`, `"98"`, or `"99"`).
+pub fn AddendaTypeCode.parse(s: str) -> AddendaTypeCode fails { Error } {
+    if s == "05" {
+        AddendaTypeCode.PaymentRelated
+    } else if s == "98" {
+        AddendaTypeCode.NotificationOfChange
+    } else if s == "99" {
+        AddendaTypeCode.Return
+    } else {
+        fail Error.InvalidAddendaType
+    }
+}
+
+/// Validation options controlling optional File Header Immediate Destination ABA checksum enforcement.
+@derive(Copy, Eq, Hash, Show)
+pub struct ParseOptions {
+    /// When `true` (default), enforces the strict ABA mod-10 checksum on File Header Immediate Destination.
+    /// When `false`, still requires leading space + 9 ASCII digits on Immediate Destination.
+    /// Entry Detail (`Type 6`) RDFI routing numbers ALWAYS enforce strict ABA mod-10 regardless of this option.
+    pub verify_header_aba: bool
+}
+
+/// Returns the default strict `ParseOptions` (`verify_header_aba: true`).
+pub fn ParseOptions.strict() -> ParseOptions {
+    ParseOptions { verify_header_aba: true }
+}
+
+/// Returns `ParseOptions` with File Header Immediate Destination ABA checksum relaxed (`verify_header_aba: false`).
+pub fn ParseOptions.relaxed_header_aba() -> ParseOptions {
+    ParseOptions { verify_header_aba: false }
+}
+
+/// Record Type `1` — NACHA File Header.
+@derive(Eq, Show)
+pub struct FileHeader {
+    /// 10-char Immediate Destination: leading ASCII space `' '` + 9-digit ABA routing number.
+    pub immediate_destination: str
+    /// 10-char Immediate Origin: leading `' '` + 9 ASCII digits, or 10 ASCII digits.
+    pub immediate_origin: str
+    /// 6-digit File Creation Date (`YYMMDD`).
+    pub file_creation_date: str
+    /// 4-digit File Creation Time (`HHMM`) or empty `""` (encoded as `"    "`).
+    pub file_creation_time: str
+    /// 1-char File ID Modifier (`'A'..='Z'` or `'0'..='9'`).
+    pub file_id_modifier: str
+    /// Up to 23-char Immediate Destination Name (printable ASCII, space-padded on wire).
+    pub immediate_destination_name: str
+    /// Up to 23-char Immediate Origin Name (printable ASCII, space-padded on wire).
+    pub immediate_origin_name: str
+    /// Up to 8-char Reference Code (printable ASCII, space-padded on wire).
+    pub reference_code: str
+}
+
+/// Record Type `5` — NACHA Batch Header.
+@derive(Eq, Show)
+pub struct BatchHeader {
+    /// Batch service class (`200` mixed, `220` credits only, `225` debits only).
+    pub service_class: ServiceClass
+    /// 1..=16-char Company Name (printable ASCII).
+    pub company_name: str
+    /// 0..=20-char Company Discretionary Data (printable ASCII).
+    pub company_discretionary_data: str
+    /// 1..=10-char Company Identification (printable ASCII).
+    pub company_id: str
+    /// 3-char Standard Entry Class (SEC) Code.
+    pub sec_code: SecCode
+    /// 1..=10-char Company Entry Description (printable ASCII).
+    pub company_entry_description: str
+    /// 0..=6-char Company Descriptive Date (printable ASCII).
+    pub company_descriptive_date: str
+    /// 6-digit Effective Entry Date (`YYMMDD`).
+    pub effective_entry_date: str
+    /// Optional 3-digit Julian Settlement Date (`"001".."366"`) or empty `""` (`"   "` on wire).
+    pub settlement_date: str
+    /// 1-char Originator Status Code (`"0"`, `"1"`, or `"2"`).
+    pub originator_status_code: str
+    /// 8-digit Originating DFI Identification.
+    pub odfi_id: str
+    /// Batch Number (`1..=9_999_999`).
+    pub batch_number: u64
+}
+
+/// Record Type `7` — NACHA Addenda Record.
+@derive(Eq, Show)
+pub struct AddendaRecord {
+    /// Addenda Type Code (`05`, `98`, or `99`).
+    pub addenda_type: AddendaTypeCode
+    /// Up to 80-char payment-related, NOC, or return information (printable ASCII).
+    pub payment_related_info: str
+    /// 4-digit Addenda Sequence Number (`1..=9_999` consecutive for `05`, `0..=9_999` for `98`/`99`).
+    pub addenda_sequence_number: u64
+    /// 7-digit Entry Detail Sequence Number (must match last 7 digits of parent Entry Detail trace number).
+    pub entry_detail_sequence_number: u64
+}
+
+/// Record Type `6` — NACHA Entry Detail (plus attached Type `7` Addenda records).
+@derive(Eq, Show)
+pub struct EntryDetail {
+    /// 2-digit ACH Transaction Code.
+    pub transaction_code: TransactionCode
+    /// 9-digit Receiving DFI ABA routing number (8-digit RDFI ID + 1-digit mod-10 check digit).
+    pub rdfi_routing: str
+    /// 1..=17-char DFI Account Number (printable ASCII).
+    pub dfi_account_number: str
+    /// Exact monetary amount in integer cents (`0..=9_999_999_999`).
+    pub amount_cents: u64
+    /// 0..=15-char Individual Identification Number (printable ASCII).
+    pub individual_id: str
+    /// 0..=22-char Individual Name (printable ASCII).
+    pub individual_name: str
+    /// 0..=2-char Discretionary Data (printable ASCII).
+    pub discretionary_data: str
+    /// 15-digit Trace Number (8-digit ODFI routing + 7-digit sequence number).
+    pub trace_number: str
+    /// Attached Record Type `7` addenda records (sets Type `6` indicator to `'1'` when non-empty).
+    pub addenda: Vec<AddendaRecord>
+}
+
+/// Record Type `8` — NACHA Batch Control.
+@derive(Eq, Show)
+pub struct BatchControl {
+    /// Service Class Code matching the Batch Header.
+    pub service_class: ServiceClass
+    /// Total count of Entry Detail (`6`) + Addenda (`7`) records in the batch.
+    pub entry_addenda_count: u64
+    /// Sum of 8-digit RDFI routing numbers across Type `6` entries modulo `10^10`.
+    pub entry_hash: u64
+    /// Total debit amount in exact integer cents.
+    pub total_debit_cents: u64
+    /// Total credit amount in exact integer cents.
+    pub total_credit_cents: u64
+    /// Company Identification matching the Batch Header.
+    pub company_id: str
+    /// Optional 0..=19-char Message Authentication Code.
+    pub message_auth_code: str
+    /// 8-digit Originating DFI Identification matching the Batch Header.
+    pub odfi_id: str
+    /// Batch Number matching the Batch Header.
+    pub batch_number: u64
+}
+
+/// Record Type `9` — NACHA File Control.
+@derive(Copy, Eq, Hash, Show)
+pub struct FileControl {
+    /// Total number of batches in the file.
+    pub batch_count: u64
+    /// Total number of 10-record blocks (`ceil(non_pad_records / 10)`).
+    pub block_count: u64
+    /// Total count of Entry Detail (`6`) + Addenda (`7`) records across all batches.
+    pub entry_addenda_count: u64
+    /// Sum of batch entry hashes modulo `10^10`.
+    pub entry_hash: u64
+    /// Total file debit amount in exact integer cents.
+    pub total_debit_cents: u64
+    /// Total file credit amount in exact integer cents.
+    pub total_credit_cents: u64
+}
+
+/// A logical NACHA Batch (`Type 5` header + `Type 6`/`7` entries & addenda + optional `Type 8` MAC).
+@derive(Eq, Show)
+pub struct Batch {
+    /// Record Type `5` Batch Header.
+    pub header: BatchHeader
+    /// Record Type `6` Entry Detail records (with attached Type `7` addenda).
+    pub entries: Vec<EntryDetail>
+    /// Optional 0..=19-char Message Authentication Code emitted in Type `8`.
+    pub message_auth_code: str
+}
+
+/// A complete logical NACHA ACH file (`Type 1` File Header + `Batches`; `Type 8`, `Type 9`, and padding are derived deterministically).
+@derive(Eq, Show)
+pub struct NachaFile {
+    /// Record Type `1` File Header.
+    pub header: FileHeader
+    /// Ordered NACHA batches in the file.
+    pub batches: Vec<Batch>
+}
+
+/// Result of parsing and strictly verifying a NACHA ACH file, including verified Type `8` and Type `9` control records.
+@derive(Eq, Show)
+pub struct ParsedFile {
+    /// Parsed logical NACHA file.
+    pub file: NachaFile
+    /// Verified Record Type `8` Batch Control for each batch (in batch order).
+    pub batch_controls: Vec<BatchControl>
+    /// Verified Record Type `9` File Control.
+    pub file_control: FileControl
+}

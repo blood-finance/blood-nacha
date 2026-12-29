@@ -1,0 +1,114 @@
+namespace blood_nacha
+
+priv fn bench_build_100_entry_file() -> NachaFile {
+    let routings: [str; 4] = [
+        "021000021",
+        "121000358",
+        "121042882",
+        "011000015",
+    ]
+    let entries: Vec<EntryDetail> = []
+    for i in 0..100 {
+        let seq: u64 = i + 1
+        let trace_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(15)
+        trace_buf.push_str("02100002")
+        push_zero_padded_u64(mut trace_buf, seq, 7)
+        let trace: str = trace_buf.to_str() ?? "021000020000001"
+        let addenda: Vec<AddendaRecord> = if i % 10 == 0 {
+            [
+                AddendaRecord {
+                    addenda_type: AddendaTypeCode.PaymentRelated,
+                    payment_related_info: "INV-2026-12-PAYROLL-SETTLEMENT",
+                    addenda_sequence_number: 1,
+                    entry_detail_sequence_number: seq,
+                },
+            ]
+        } else {
+            []
+        }
+        entries.push(EntryDetail {
+            transaction_code: if i % 4 == 0 { TransactionCode.CheckingDebit } else { TransactionCode.CheckingCredit },
+            rdfi_routing: routings[i % 4].clone(),
+            dfi_account_number: "000123456789",
+            amount_cents: 125_000 + i * 137,
+            individual_id: "EMP-0001",
+            individual_name: "JANE DOE",
+            discretionary_data: "",
+            trace_number: trace,
+            addenda,
+        })
+    }
+    NachaFile {
+        header: FileHeader {
+            immediate_destination: " 021000021",
+            immediate_origin: "1234567890",
+            file_creation_date: "261229",
+            file_creation_time: "1430",
+            file_id_modifier: "A",
+            immediate_destination_name: "JPMORGAN CHASE",
+            immediate_origin_name: "ACME PAYROLL INC",
+            reference_code: "REF00001",
+        },
+        batches: [
+            Batch {
+                header: BatchHeader {
+                    service_class: ServiceClass.Mixed,
+                    company_name: "ACME PAYROLL",
+                    company_discretionary_data: "DEC PAYROLL",
+                    company_id: "1234567890",
+                    sec_code: SecCode.Ppd,
+                    company_entry_description: "PAYROLL",
+                    company_descriptive_date: "261229",
+                    effective_entry_date: "261230",
+                    settlement_date: "",
+                    originator_status_code: "1",
+                    odfi_id: "02100002",
+                    batch_number: 1,
+                },
+                entries,
+                message_auth_code: "",
+            },
+        ],
+    }
+}
+
+/// Benchmarks parsing and strictly verifying a 100-entry (plus 10 addenda) NACHA ACH file.
+pub fn bench_parse_nacha_100_entries(mut b: std.perf.Bencher) -> u64 {
+    let file: NachaFile = bench_build_100_entry_file()
+    let wire: str = match try encode_file(file) {
+        .Ok(w) => w
+        .Err(_) => {
+            assert false
+            return 0
+        }
+    }
+    let acc: u64 = 0
+    while b.step() {
+        match try parse_file(wire) {
+            .Ok(parsed) => {
+                acc += parsed.file_control.entry_hash + parsed.file_control.total_credit_cents
+            }
+            .Err(_) => {
+                assert false
+            }
+        }
+    }
+    acc.black_box()
+}
+
+/// Benchmarks strictly validating and encoding a 100-entry (plus 10 addenda) NACHA ACH file.
+pub fn bench_encode_nacha_100_entries(mut b: std.perf.Bencher) -> u64 {
+    let file: NachaFile = bench_build_100_entry_file()
+    let acc: u64 = 0
+    while b.step() {
+        match try encode_file(file) {
+            .Ok(wire) => {
+                acc += wire.len()
+            }
+            .Err(_) => {
+                assert false
+            }
+        }
+    }
+    acc.black_box()
+}

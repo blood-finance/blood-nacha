@@ -1,0 +1,827 @@
+namespace blood_nacha
+
+priv fn validate_entry_for_batch(batch_sc: ServiceClass, entry: EntryDetail) -> (u64, u64, u64, u64) fails { Error } {
+    let tc: TransactionCode = entry.transaction_code
+    match batch_sc {
+        .CreditsOnly => {
+            if tc.is_debit() {
+                fail Error.ServiceClassViolation
+            }
+        }
+        .DebitsOnly => {
+            if tc.is_credit() {
+                fail Error.ServiceClassViolation
+            }
+        }
+        .Mixed => {}
+    }
+
+    if entry.amount_cents > MAX_ENTRY_AMOUNT_CENTS {
+        fail Error.FieldTooLong
+    }
+    if tc.requires_zero_amount() && entry.amount_cents != 0 {
+        fail Error.NonZeroPrenoteAmount
+    }
+
+    let rb: [u8] = entry.rdfi_routing
+    if !validate_aba_bytes(rb) {
+        fail Error.InvalidAbaRouting
+    }
+    let rdfi_num: u64 = parse_u64_digits(rb[0..8])?
+
+    validate_ascii_field(entry.dfi_account_number, 1, 17)?
+    validate_ascii_field(entry.individual_id, 0, 15)?
+    validate_ascii_field(entry.individual_name, 0, 22)?
+    validate_ascii_field(entry.discretionary_data, 0, 2)?
+
+    let tb: [u8] = entry.trace_number
+    if tb.len() != 15 || !is_all_digits(tb) {
+        fail Error.InvalidField
+    }
+    let trace_seq: u64 = parse_u64_digits(tb[8..15])?
+
+    let addenda_count: u64 = entry.addenda.len()
+    let expected_05_seq: u64 = 1
+    for i in 0..addenda_count {
+        let add: AddendaRecord = entry.addenda[i]
+        if add.addenda_sequence_number > MAX_ADDENDA_SEQ {
+            fail Error.FieldTooLong
+        }
+        if add.entry_detail_sequence_number != trace_seq {
+            fail Error.AddendaSequenceMismatch
+        }
+        if add.addenda_type == AddendaTypeCode.PaymentRelated {
+            if add.addenda_sequence_number != expected_05_seq {
+                fail Error.AddendaSequenceMismatch
+            }
+            expected_05_seq += 1
+        }
+        validate_ascii_field(add.payment_related_info, 0, 80)?
+    }
+
+    let debit: u64 = if tc.is_debit() { entry.amount_cents } else { 0 }
+    let credit: u64 = if tc.is_credit() { entry.amount_cents } else { 0 }
+    (1 + addenda_count, rdfi_num, debit, credit)
+}
+
+priv fn validate_batch_header(h: BatchHeader) fails { Error } {
+    validate_ascii_field(h.company_name, 1, 16)?
+    validate_ascii_field(h.company_discretionary_data, 0, 20)?
+    validate_ascii_field(h.company_id, 1, 10)?
+    validate_ascii_field(h.company_entry_description, 1, 10)?
+    validate_ascii_field(h.company_descriptive_date, 0, 6)?
+
+    let eff_b: [u8] = h.effective_entry_date
+    validate_yymmdd(eff_b)?
+    validate_settlement_date_str(h.settlement_date)?
+    validate_originator_status(h.originator_status_code)?
+
+    let odfi_b: [u8] = h.odfi_id
+    if odfi_b.len() != 8 || !is_all_digits(odfi_b) {
+        fail Error.InvalidField
+    }
+    if h.batch_number == 0 || h.batch_number > MAX_BATCH_NUMBER {
+        fail Error.InvalidField
+    }
+}
+
+priv fn validate_file_header(h: FileHeader, verify_header_aba: bool) fails { Error } {
+    validate_immediate_destination(h.immediate_destination, verify_header_aba)?
+    validate_immediate_origin(h.immediate_origin)?
+    let date_b: [u8] = h.file_creation_date
+    validate_yymmdd(date_b)?
+    let time_b: [u8] = h.file_creation_time
+    if time_b.len() != 0 {
+        validate_hhmm(time_b)?
+    }
+    validate_file_id_modifier(h.file_id_modifier)?
+    validate_ascii_field(h.immediate_destination_name, 0, 23)?
+    validate_ascii_field(h.immediate_origin_name, 0, 23)?
+    validate_ascii_field(h.reference_code, 0, 8)?
+}
+
+/// Validates a `Batch` and computes its exact Record Type `8` `BatchControl`.
+pub fn compute_batch_control(batch: Batch) -> BatchControl fails { Error } {
+    validate_batch_header(batch.header)?
+    validate_ascii_field(batch.message_auth_code, 0, 19)?
+
+    let entry_addenda_count: u64 = 0
+    let entry_hash: u64 = 0
+    let total_debit: u64 = 0
+    let total_credit: u64 = 0
+
+    for i in 0..batch.entries.len() {
+        let (cnt, rdfi_num, debit, credit) = validate_entry_for_batch(batch.header.service_class, batch.entries[i])?
+        entry_addenda_count += cnt
+        entry_hash = (entry_hash + rdfi_num) % ENTRY_HASH_MOD
+        if total_debit > MAX_CONTROL_AMOUNT_CENTS - debit {
+            fail Error.ControlAmountOverflow
+        }
+        total_debit += debit
+        if total_credit > MAX_CONTROL_AMOUNT_CENTS - credit {
+            fail Error.ControlAmountOverflow
+        }
+        total_credit += credit
+    }
+
+    BatchControl {
+        service_class: batch.header.service_class,
+        entry_addenda_count,
+        entry_hash,
+        total_debit_cents: total_debit,
+        total_credit_cents: total_credit,
+        company_id: batch.header.company_id.clone(),
+        message_auth_code: batch.message_auth_code.clone(),
+        odfi_id: batch.header.odfi_id.clone(),
+        batch_number: batch.header.batch_number,
+    }
+}
+
+priv fn compute_controls_with_options(file: NachaFile, options: ParseOptions) -> (Vec<BatchControl>, FileControl, u64) fails { Error } {
+    validate_file_header(file.header, options.verify_header_aba)?
+    let batch_count: u64 = file.batches.len()
+    let batch_controls: Vec<BatchControl> = []
+    let total_ea_count: u64 = 0
+    let file_hash: u64 = 0
+    let total_debit: u64 = 0
+    let total_credit: u64 = 0
+    // Non-pad records: File Header (1) + File Control (1) + per-batch (Batch Header + entries/addenda + Batch Control)
+    let non_pad_records: u64 = 2
+
+    for i in 0..batch_count {
+        let bc: BatchControl = compute_batch_control(file.batches[i])?
+        total_ea_count += bc.entry_addenda_count
+        file_hash = (file_hash + bc.entry_hash) % ENTRY_HASH_MOD
+        if total_debit > MAX_CONTROL_AMOUNT_CENTS - bc.total_debit_cents {
+            fail Error.ControlAmountOverflow
+        }
+        total_debit += bc.total_debit_cents
+        if total_credit > MAX_CONTROL_AMOUNT_CENTS - bc.total_credit_cents {
+            fail Error.ControlAmountOverflow
+        }
+        total_credit += bc.total_credit_cents
+        non_pad_records += 2 + bc.entry_addenda_count
+        batch_controls.push(bc)
+    }
+
+    let block_count: u64 = (non_pad_records + BLOCKING_FACTOR - 1) / BLOCKING_FACTOR
+    let fc: FileControl = FileControl {
+        batch_count,
+        block_count,
+        entry_addenda_count: total_ea_count,
+        entry_hash: file_hash,
+        total_debit_cents: total_debit,
+        total_credit_cents: total_credit,
+    }
+    (batch_controls, fc, non_pad_records)
+}
+
+/// Validates a `NachaFile` (with strict File Header ABA checking) and computes its exact Record Type `9` `FileControl`.
+pub fn compute_file_control(file: NachaFile) -> FileControl fails { Error } {
+    compute_file_control_with_options(file, ParseOptions.strict())?
+}
+
+/// Validates a `NachaFile` with explicit `ParseOptions` and computes its exact Record Type `9` `FileControl`.
+pub fn compute_file_control_with_options(file: NachaFile, options: ParseOptions) -> FileControl fails { Error } {
+    let (_, fc, _) = compute_controls_with_options(file, options)?
+    fc
+}
+
+priv fn emit_file_header(mut out: std.bytes.Bytes, h: FileHeader) {
+    out.push_str("101")
+    out.push_str(h.immediate_destination)
+    out.push_str(h.immediate_origin)
+    out.push_str(h.file_creation_date)
+    if h.file_creation_time.len() == 0 {
+        out.push_str("    ")
+    } else {
+        out.push_str(h.file_creation_time)
+    }
+    out.push_str(h.file_id_modifier)
+    out.push_str("094101")
+    push_right_padded_str(mut out, h.immediate_destination_name, 23)
+    push_right_padded_str(mut out, h.immediate_origin_name, 23)
+    push_right_padded_str(mut out, h.reference_code, 8)
+    out.push_byte('\n')
+}
+
+priv fn emit_batch_header(mut out: std.bytes.Bytes, h: BatchHeader) {
+    out.push_byte('5')
+    out.push_str(h.service_class.code())
+    push_right_padded_str(mut out, h.company_name, 16)
+    push_right_padded_str(mut out, h.company_discretionary_data, 20)
+    push_right_padded_str(mut out, h.company_id, 10)
+    out.push_str(h.sec_code.code())
+    push_right_padded_str(mut out, h.company_entry_description, 10)
+    push_right_padded_str(mut out, h.company_descriptive_date, 6)
+    out.push_str(h.effective_entry_date)
+    if h.settlement_date.len() == 0 {
+        out.push_str("   ")
+    } else {
+        out.push_str(h.settlement_date)
+    }
+    out.push_str(h.originator_status_code)
+    out.push_str(h.odfi_id)
+    push_zero_padded_u64(mut out, h.batch_number, 7)
+    out.push_byte('\n')
+}
+
+priv fn emit_entry_and_addenda(mut out: std.bytes.Bytes, e: EntryDetail) {
+    out.push_byte('6')
+    out.push_str(e.transaction_code.code())
+    out.push_str(e.rdfi_routing)
+    push_right_padded_str(mut out, e.dfi_account_number, 17)
+    push_zero_padded_u64(mut out, e.amount_cents, 10)
+    push_right_padded_str(mut out, e.individual_id, 15)
+    push_right_padded_str(mut out, e.individual_name, 22)
+    push_right_padded_str(mut out, e.discretionary_data, 2)
+    let has_addenda: bool = e.addenda.len() != 0
+    out.push_byte(if has_addenda { '1' } else { '0' })
+    out.push_str(e.trace_number)
+    out.push_byte('\n')
+
+    for i in 0..e.addenda.len() {
+        let a: AddendaRecord = e.addenda[i]
+        out.push_byte('7')
+        out.push_str(a.addenda_type.code())
+        push_right_padded_str(mut out, a.payment_related_info, 80)
+        push_zero_padded_u64(mut out, a.addenda_sequence_number, 4)
+        push_zero_padded_u64(mut out, a.entry_detail_sequence_number, 7)
+        out.push_byte('\n')
+    }
+}
+
+priv fn emit_batch_control(mut out: std.bytes.Bytes, bc: BatchControl) {
+    out.push_byte('8')
+    out.push_str(bc.service_class.code())
+    push_zero_padded_u64(mut out, bc.entry_addenda_count, 6)
+    push_zero_padded_u64(mut out, bc.entry_hash, 10)
+    push_zero_padded_u64(mut out, bc.total_debit_cents, 12)
+    push_zero_padded_u64(mut out, bc.total_credit_cents, 12)
+    push_right_padded_str(mut out, bc.company_id, 10)
+    push_right_padded_str(mut out, bc.message_auth_code, 19)
+    push_spaces(mut out, 6)
+    out.push_str(bc.odfi_id)
+    push_zero_padded_u64(mut out, bc.batch_number, 7)
+    out.push_byte('\n')
+}
+
+priv fn emit_file_control(mut out: std.bytes.Bytes, fc: FileControl) {
+    out.push_byte('9')
+    push_zero_padded_u64(mut out, fc.batch_count, 6)
+    push_zero_padded_u64(mut out, fc.block_count, 6)
+    push_zero_padded_u64(mut out, fc.entry_addenda_count, 8)
+    push_zero_padded_u64(mut out, fc.entry_hash, 10)
+    push_zero_padded_u64(mut out, fc.total_debit_cents, 12)
+    push_zero_padded_u64(mut out, fc.total_credit_cents, 12)
+    push_spaces(mut out, 39)
+    out.push_byte('\n')
+}
+
+/// Strictly validates and encodes a `NachaFile` into deterministic 94-byte LF-delimited NACHA ASCII text,
+/// including exact Type `8` Batch Controls, Type `9` File Control, and blocking-factor `10` padding lines.
+/// Zero silent truncation: fails if any field exceeds its fixed width or contains non-printable ASCII.
+pub fn encode_file(file: NachaFile) -> str fails { Error } {
+    encode_file_with_options(file, ParseOptions.strict())?
+}
+
+/// Strictly validates and encodes a `NachaFile` with explicit `ParseOptions` into NACHA ASCII text.
+pub fn encode_file_with_options(file: NachaFile, options: ParseOptions) -> str fails { Error } {
+    let bytes: Vec<u8> = encode_file_bytes_with_options(file, options)?
+    std.text.from_utf8_slice(bytes) ?? fail Error.InvalidCharacter
+}
+
+/// Strictly validates and encodes a `NachaFile` into raw ASCII bytes.
+pub fn encode_file_bytes(file: NachaFile) -> Vec<u8> fails { Error } {
+    encode_file_bytes_with_options(file, ParseOptions.strict())?
+}
+
+/// Strictly validates and encodes a `NachaFile` with explicit `ParseOptions` into raw ASCII bytes.
+pub fn encode_file_bytes_with_options(file: NachaFile, options: ParseOptions) -> Vec<u8> fails { Error } {
+    let (batch_controls, fc, non_pad_records) = compute_controls_with_options(file, options)?
+    let total_records: u64 = fc.block_count * BLOCKING_FACTOR
+    let pad_records: u64 = total_records - non_pad_records
+    let total_bytes: u64 = total_records * (RECORD_LEN + 1)
+    if total_bytes > MAX_NACHA_BYTES {
+        fail Error.MaxBytesExceeded
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+    emit_file_header(mut out, file.header)
+    for i in 0..file.batches.len() {
+        let batch: Batch = file.batches[i]
+        emit_batch_header(mut out, batch.header)
+        for j in 0..batch.entries.len() {
+            emit_entry_and_addenda(mut out, batch.entries[j])
+        }
+        emit_batch_control(mut out, batch_controls[i])
+    }
+    emit_file_control(mut out, fc)
+    for _ in 0..pad_records {
+        push_padding_record(mut out)
+    }
+    out.into_vec()
+}
+
+priv fn parse_file_header_record(rec: [u8], verify_header_aba: bool) -> FileHeader fails { Error } {
+    if rec[1] != '0' || rec[2] != '1' {
+        fail Error.InvalidField
+    }
+    let imm_dest: str = slice_exact_ascii(rec[3..13])?
+    validate_immediate_destination(imm_dest, verify_header_aba)?
+
+    let imm_orig: str = slice_exact_ascii(rec[13..23])?
+    validate_immediate_origin(imm_orig)?
+
+    validate_yymmdd(rec[23..29])?
+    let file_creation_date: str = slice_exact_ascii(rec[23..29])?
+
+    let file_creation_time: str = if is_all_spaces(rec[29..33]) {
+        ""
+    } else {
+        validate_hhmm(rec[29..33])?
+        slice_exact_ascii(rec[29..33])?
+    }
+
+    let file_id_modifier: str = slice_exact_ascii(rec[33..34])?
+    validate_file_id_modifier(file_id_modifier)?
+
+    // Record Size = "094", Blocking Factor = "10", Format Code = "1"
+    if rec[34] != '0' || rec[35] != '9' || rec[36] != '4'
+        || rec[37] != '1' || rec[38] != '0' || rec[39] != '1'
+    {
+        fail Error.InvalidField
+    }
+
+    let imm_dest_name: str = slice_trimmed_ascii(rec[40..63])?
+    let imm_orig_name: str = slice_trimmed_ascii(rec[63..86])?
+    let reference_code: str = slice_trimmed_ascii(rec[86..94])?
+
+    FileHeader {
+        immediate_destination: imm_dest,
+        immediate_origin: imm_orig,
+        file_creation_date,
+        file_creation_time,
+        file_id_modifier,
+        immediate_destination_name: imm_dest_name,
+        immediate_origin_name: imm_orig_name,
+        reference_code,
+    }
+}
+
+priv fn parse_batch_header_record(rec: [u8]) -> BatchHeader fails { Error } {
+    let sc_str: str = slice_exact_ascii(rec[1..4])?
+    let service_class: ServiceClass = ServiceClass.parse(sc_str)?
+
+    let company_name: str = slice_trimmed_ascii(rec[4..20])?
+    if company_name.len() == 0 {
+        fail Error.InvalidField
+    }
+    let company_discretionary_data: str = slice_trimmed_ascii(rec[20..40])?
+    let company_id: str = slice_trimmed_ascii(rec[40..50])?
+    if company_id.len() == 0 {
+        fail Error.InvalidField
+    }
+
+    let sec_str: str = slice_exact_ascii(rec[50..53])?
+    let sec_code: SecCode = SecCode.parse(sec_str)?
+
+    let company_entry_description: str = slice_trimmed_ascii(rec[53..63])?
+    if company_entry_description.len() == 0 {
+        fail Error.InvalidField
+    }
+    let company_descriptive_date: str = slice_trimmed_ascii(rec[63..69])?
+
+    validate_yymmdd(rec[69..75])?
+    let effective_entry_date: str = slice_exact_ascii(rec[69..75])?
+
+    let settlement_date: str = if is_all_spaces(rec[75..78]) {
+        ""
+    } else {
+        let s: str = slice_exact_ascii(rec[75..78])?
+        validate_settlement_date_str(s)?
+        s
+    }
+
+    let originator_status_code: str = slice_exact_ascii(rec[78..79])?
+    validate_originator_status(originator_status_code)?
+
+    if !is_all_digits(rec[79..87]) {
+        fail Error.InvalidField
+    }
+    let odfi_id: str = slice_exact_ascii(rec[79..87])?
+
+    let batch_number: u64 = parse_u64_digits(rec[87..94])?
+    if batch_number == 0 {
+        fail Error.InvalidField
+    }
+
+    BatchHeader {
+        service_class,
+        company_name,
+        company_discretionary_data,
+        company_id,
+        sec_code,
+        company_entry_description,
+        company_descriptive_date,
+        effective_entry_date,
+        settlement_date,
+        originator_status_code,
+        odfi_id,
+        batch_number,
+    }
+}
+
+priv fn parse_entry_detail_record(rec: [u8], batch_sc: ServiceClass) -> (EntryDetail, bool, u64, u64) fails { Error } {
+    let tc_str: str = slice_exact_ascii(rec[1..3])?
+    let transaction_code: TransactionCode = TransactionCode.parse(tc_str)?
+
+    match batch_sc {
+        .CreditsOnly => {
+            if transaction_code.is_debit() {
+                fail Error.ServiceClassViolation
+            }
+        }
+        .DebitsOnly => {
+            if transaction_code.is_credit() {
+                fail Error.ServiceClassViolation
+            }
+        }
+        .Mixed => {}
+    }
+
+    if !validate_aba_bytes(rec[3..12]) {
+        fail Error.InvalidAbaRouting
+    }
+    let rdfi_routing: str = slice_exact_ascii(rec[3..12])?
+    let rdfi_num: u64 = parse_u64_digits(rec[3..11])?
+
+    let dfi_account_number: str = slice_trimmed_ascii(rec[12..29])?
+    if dfi_account_number.len() == 0 {
+        fail Error.InvalidField
+    }
+
+    let amount_cents: u64 = parse_u64_digits(rec[29..39])?
+    if transaction_code.requires_zero_amount() && amount_cents != 0 {
+        fail Error.NonZeroPrenoteAmount
+    }
+
+    let individual_id: str = slice_trimmed_ascii(rec[39..54])?
+    let individual_name: str = slice_trimmed_ascii(rec[54..76])?
+    let discretionary_data: str = slice_trimmed_ascii(rec[76..78])?
+
+    let ind_byte: u8 = rec[78]
+    let expect_addenda: bool = if ind_byte == '0' {
+        false
+    } else if ind_byte == '1' {
+        true
+    } else {
+        fail Error.InvalidField
+    }
+
+    if !is_all_digits(rec[79..94]) {
+        fail Error.InvalidField
+    }
+    let trace_number: str = slice_exact_ascii(rec[79..94])?
+    let trace_seq: u64 = parse_u64_digits(rec[87..94])?
+
+    let entry: EntryDetail = EntryDetail {
+        transaction_code,
+        rdfi_routing,
+        dfi_account_number,
+        amount_cents,
+        individual_id,
+        individual_name,
+        discretionary_data,
+        trace_number,
+        addenda: [],
+    }
+    (entry, expect_addenda, rdfi_num, trace_seq)
+}
+
+priv fn parse_addenda_record(rec: [u8]) -> AddendaRecord fails { Error } {
+    let at_str: str = slice_exact_ascii(rec[1..3])?
+    let addenda_type: AddendaTypeCode = AddendaTypeCode.parse(at_str)?
+    let payment_related_info: str = slice_trimmed_ascii(rec[3..83])?
+    let addenda_sequence_number: u64 = parse_u64_digits(rec[83..87])?
+    let entry_detail_sequence_number: u64 = parse_u64_digits(rec[87..94])?
+
+    AddendaRecord {
+        addenda_type,
+        payment_related_info,
+        addenda_sequence_number,
+        entry_detail_sequence_number,
+    }
+}
+
+priv fn parse_batch_control_record(rec: [u8]) -> BatchControl fails { Error } {
+    let sc_str: str = slice_exact_ascii(rec[1..4])?
+    let service_class: ServiceClass = ServiceClass.parse(sc_str)?
+    let entry_addenda_count: u64 = parse_u64_digits(rec[4..10])?
+    let entry_hash: u64 = parse_u64_digits(rec[10..20])?
+    let total_debit_cents: u64 = parse_u64_digits(rec[20..32])?
+    let total_credit_cents: u64 = parse_u64_digits(rec[32..44])?
+    let company_id: str = slice_trimmed_ascii(rec[44..54])?
+    let message_auth_code: str = slice_trimmed_ascii(rec[54..73])?
+    if !is_all_spaces(rec[73..79]) {
+        fail Error.InvalidField
+    }
+    if !is_all_digits(rec[79..87]) {
+        fail Error.InvalidField
+    }
+    let odfi_id: str = slice_exact_ascii(rec[79..87])?
+    let batch_number: u64 = parse_u64_digits(rec[87..94])?
+
+    BatchControl {
+        service_class,
+        entry_addenda_count,
+        entry_hash,
+        total_debit_cents,
+        total_credit_cents,
+        company_id,
+        message_auth_code,
+        odfi_id,
+        batch_number,
+    }
+}
+
+priv fn parse_file_control_record(rec: [u8]) -> FileControl fails { Error } {
+    let batch_count: u64 = parse_u64_digits(rec[1..7])?
+    let block_count: u64 = parse_u64_digits(rec[7..13])?
+    let entry_addenda_count: u64 = parse_u64_digits(rec[13..21])?
+    let entry_hash: u64 = parse_u64_digits(rec[21..31])?
+    let total_debit_cents: u64 = parse_u64_digits(rec[31..43])?
+    let total_credit_cents: u64 = parse_u64_digits(rec[43..55])?
+    if !is_all_spaces(rec[55..94]) {
+        fail Error.InvalidField
+    }
+
+    FileControl {
+        batch_count,
+        block_count,
+        entry_addenda_count,
+        entry_hash,
+        total_debit_cents,
+        total_credit_cents,
+    }
+}
+
+priv fn is_padding_record(rec: [u8]) -> bool {
+    for i in 0..RECORD_LEN {
+        if rec[i] != '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn next_record_bounds(input: [u8], pos: u64) -> (u64, u64) fails { Error } {
+    let n: u64 = input.len()
+    if n - pos < RECORD_LEN {
+        fail Error.InvalidRecordLength
+    }
+    let rec_end: u64 = pos + RECORD_LEN
+    for i in pos..rec_end {
+        if input[i] == '\n' || input[i] == '\r' {
+            fail Error.InvalidRecordLength
+        }
+    }
+    let next_pos: u64 = if rec_end == n {
+        n
+    } else if input[rec_end] == '\n' {
+        rec_end + 1
+    } else if input[rec_end] == '\r' {
+        if rec_end + 1 >= n || input[rec_end + 1] != '\n' {
+            fail Error.InvalidLineEnding
+        }
+        rec_end + 2
+    } else {
+        fail Error.InvalidRecordLength
+    }
+    (rec_end, next_pos)
+}
+
+/// Strictly parses and verifies a NACHA ACH file from ASCII text using default strict options
+/// (`verify_header_aba: true`). Accepts `\n` or `\r\n` line endings.
+pub fn parse_file(input: str) -> ParsedFile fails { Error } {
+    let b: [u8] = input
+    parse_file_bytes(b, ParseOptions.strict())?
+}
+
+/// Strictly parses and verifies a NACHA ACH file from ASCII text with explicit `ParseOptions`.
+pub fn parse_file_with_options(input: str, options: ParseOptions) -> ParsedFile fails { Error } {
+    let b: [u8] = input
+    parse_file_bytes(b, options)?
+}
+
+/// Strictly parses and verifies a NACHA ACH file from raw ASCII bytes with explicit `ParseOptions`.
+pub fn parse_file_bytes(input: [u8], options: ParseOptions) -> ParsedFile fails { Error } {
+    let n: u64 = input.len()
+    if n == 0 {
+        fail Error.EmptyInput
+    }
+    if n > MAX_NACHA_BYTES {
+        fail Error.MaxBytesExceeded
+    }
+
+    // Record 0 MUST be Type 1 (File Header).
+    let (h_end, pos0) = next_record_bounds(input, 0)?
+    let h_rec: [u8] = input[0..h_end]
+    if h_rec[0] != '1' {
+        fail Error.UnexpectedRecordOrder
+    }
+    let file_header: FileHeader = parse_file_header_record(h_rec, options.verify_header_aba)?
+
+    let batches: Vec<Batch> = []
+    let batch_controls: Vec<BatchControl> = []
+    let file_ea_count: u64 = 0
+    let file_entry_hash: u64 = 0
+    let file_total_debit: u64 = 0
+    let file_total_credit: u64 = 0
+    let non_pad_records: u64 = 1
+
+    let cur_bh: Option<BatchHeader> = .None
+    let cur_entries: Vec<EntryDetail> = []
+    let batch_ea_count: u64 = 0
+    let batch_hash: u64 = 0
+    let batch_debit: u64 = 0
+    let batch_credit: u64 = 0
+
+    let cur_expect_addenda: bool = false
+    let cur_addenda_count: u64 = 0
+    let cur_trace_seq: u64 = 0
+    let cur_05_seq: u64 = 1
+
+    let parsed_fc: Option<FileControl> = .None
+    let expected_pad_records: u64 = 0
+    let actual_pad_records: u64 = 0
+
+    let pos: u64 = pos0
+    while pos < n {
+        let (rec_end, next_pos) = next_record_bounds(input, pos)?
+        let rec: [u8] = input[pos..rec_end]
+        pos = next_pos
+
+        if parsed_fc is .Some(_) {
+            if !is_padding_record(rec) {
+                fail Error.InvalidPadding
+            }
+            actual_pad_records += 1
+            continue
+        }
+
+        let rtype: u8 = rec[0]
+        if rtype == '5' {
+            if cur_bh is .Some(_) {
+                fail Error.UnexpectedRecordOrder
+            }
+            let bh: BatchHeader = parse_batch_header_record(rec)?
+            cur_bh = .Some(bh)
+            cur_entries = []
+            batch_ea_count = 0
+            batch_hash = 0
+            batch_debit = 0
+            batch_credit = 0
+            cur_expect_addenda = false
+            cur_addenda_count = 0
+            non_pad_records += 1
+        } else if rtype == '6' {
+            let batch_sc: ServiceClass = if cur_bh is .Some(bh) {
+                bh.service_class
+            } else {
+                fail Error.UnexpectedRecordOrder
+            }
+            if cur_expect_addenda && cur_addenda_count == 0 {
+                fail Error.MissingAddenda
+            }
+
+            let (entry, expect_addenda, rdfi_num, trace_seq) = parse_entry_detail_record(rec, batch_sc)?
+
+            batch_ea_count += 1
+            batch_hash = (batch_hash + rdfi_num) % ENTRY_HASH_MOD
+            if entry.transaction_code.is_debit() {
+                if batch_debit > MAX_CONTROL_AMOUNT_CENTS - entry.amount_cents {
+                    fail Error.ControlAmountOverflow
+                }
+                batch_debit += entry.amount_cents
+            } else {
+                if batch_credit > MAX_CONTROL_AMOUNT_CENTS - entry.amount_cents {
+                    fail Error.ControlAmountOverflow
+                }
+                batch_credit += entry.amount_cents
+            }
+
+            cur_entries.push(entry)
+            cur_expect_addenda = expect_addenda
+            cur_addenda_count = 0
+            cur_trace_seq = trace_seq
+            cur_05_seq = 1
+            non_pad_records += 1
+        } else if rtype == '7' {
+            if !cur_expect_addenda {
+                fail Error.UnexpectedAddenda
+            }
+            let add: AddendaRecord = parse_addenda_record(rec)?
+            if add.entry_detail_sequence_number != cur_trace_seq {
+                fail Error.AddendaSequenceMismatch
+            }
+            if add.addenda_type == AddendaTypeCode.PaymentRelated {
+                if add.addenda_sequence_number != cur_05_seq {
+                    fail Error.AddendaSequenceMismatch
+                }
+                cur_05_seq += 1
+            }
+            batch_ea_count += 1
+            let last_idx: u64 = cur_entries.len() - 1
+            cur_entries[last_idx].addenda.push(add)
+            cur_addenda_count += 1
+            non_pad_records += 1
+        } else if rtype == '8' {
+            let bh: BatchHeader = if cur_bh is .Some(h) {
+                h
+            } else {
+                fail Error.UnexpectedRecordOrder
+            }
+            if cur_expect_addenda && cur_addenda_count == 0 {
+                fail Error.MissingAddenda
+            }
+
+            let bc: BatchControl = parse_batch_control_record(rec)?
+            if bc.service_class != bh.service_class
+                || bc.entry_addenda_count != batch_ea_count
+                || bc.entry_hash != batch_hash
+                || bc.total_debit_cents != batch_debit
+                || bc.total_credit_cents != batch_credit
+                || bc.company_id != bh.company_id
+                || bc.odfi_id != bh.odfi_id
+                || bc.batch_number != bh.batch_number
+            {
+                fail Error.BatchControlMismatch
+            }
+
+            file_ea_count += bc.entry_addenda_count
+            file_entry_hash = (file_entry_hash + bc.entry_hash) % ENTRY_HASH_MOD
+            if file_total_debit > MAX_CONTROL_AMOUNT_CENTS - bc.total_debit_cents {
+                fail Error.ControlAmountOverflow
+            }
+            file_total_debit += bc.total_debit_cents
+            if file_total_credit > MAX_CONTROL_AMOUNT_CENTS - bc.total_credit_cents {
+                fail Error.ControlAmountOverflow
+            }
+            file_total_credit += bc.total_credit_cents
+
+            let mac: str = bc.message_auth_code.clone()
+            batches.push(Batch {
+                header: bh,
+                entries: cur_entries,
+                message_auth_code: mac,
+            })
+            batch_controls.push(bc)
+            cur_bh = .None
+            cur_entries = []
+            cur_expect_addenda = false
+            cur_addenda_count = 0
+            non_pad_records += 1
+        } else if rtype == '9' {
+            if cur_bh is .Some(_) {
+                fail Error.UnexpectedRecordOrder
+            }
+            non_pad_records += 1
+            let fc: FileControl = parse_file_control_record(rec)?
+            let expected_block_count: u64 = (non_pad_records + BLOCKING_FACTOR - 1) / BLOCKING_FACTOR
+            if fc.batch_count != batches.len()
+                || fc.block_count != expected_block_count
+                || fc.entry_addenda_count != file_ea_count
+                || fc.entry_hash != file_entry_hash
+                || fc.total_debit_cents != file_total_debit
+                || fc.total_credit_cents != file_total_credit
+            {
+                fail Error.FileControlMismatch
+            }
+            expected_pad_records = expected_block_count * BLOCKING_FACTOR - non_pad_records
+            parsed_fc = .Some(fc)
+        } else if rtype == '1' {
+            fail Error.UnexpectedRecordOrder
+        } else {
+            fail Error.InvalidRecordType
+        }
+    }
+
+    let final_fc: FileControl = if parsed_fc is .Some(fc) {
+        fc
+    } else {
+        fail Error.MissingFileControl
+    }
+    if actual_pad_records != expected_pad_records {
+        fail Error.InvalidPadding
+    }
+
+    ParsedFile {
+        file: NachaFile {
+            header: file_header,
+            batches,
+        },
+        batch_controls,
+        file_control: final_fc,
+    }
+}

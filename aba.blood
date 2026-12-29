@@ -1,0 +1,228 @@
+namespace blood_nacha
+
+/// Validates a 9-digit US ABA routing transit number using the NACHA/ABA mod-10 checksum:
+/// `(3*(d0 + d3 + d6) + 7*(d1 + d4 + d7) + (d2 + d5 + d8)) % 10 == 0`.
+/// Rejects any string whose byte length is not `9` or contains non-ASCII-digit bytes.
+pub fn validate_aba_routing(routing: str) -> bool {
+    let b: [u8] = routing
+    validate_aba_bytes(b)
+}
+
+/// Computes the 9th ABA mod-10 check digit (`0u8..=9u8`) for an 8-digit ASCII routing prefix.
+pub fn compute_aba_check_digit(routing8: str) -> u8 fails { Error } {
+    let b: [u8] = routing8
+    if b.len() != 8 {
+        fail Error.InvalidAbaRouting
+    }
+    for i in 0..8 {
+        if b[i] < '0' || b[i] > '9' {
+            fail Error.InvalidAbaRouting
+        }
+    }
+    let w3: u64 = ((b[0] - '0') + (b[3] - '0') + (b[6] - '0')).to_u64()
+    let w7: u64 = ((b[1] - '0') + (b[4] - '0') + (b[7] - '0')).to_u64()
+    let w1: u64 = ((b[2] - '0') + (b[5] - '0')).to_u64()
+    let rem: u64 = (3 * w3 + 7 * w7 + w1) % 10
+    ((10 - rem) % 10).to_u8()
+}
+
+priv fn validate_aba_bytes(b: [u8]) -> bool {
+    if b.len() != 9 {
+        return false
+    }
+    for i in 0..9 {
+        if b[i] < '0' || b[i] > '9' {
+            return false
+        }
+    }
+    let w3: u64 = ((b[0] - '0') + (b[3] - '0') + (b[6] - '0')).to_u64()
+    let w7: u64 = ((b[1] - '0') + (b[4] - '0') + (b[7] - '0')).to_u64()
+    let w1: u64 = ((b[2] - '0') + (b[5] - '0') + (b[8] - '0')).to_u64()
+    (3 * w3 + 7 * w7 + w1) % 10 == 0
+}
+
+priv fn is_all_digits(b: [u8]) -> bool {
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_all_spaces(b: [u8]) -> bool {
+    for i in 0..b.len() {
+        if b[i] != ' ' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_printable_ascii(b: [u8]) fails { Error } {
+    for i in 0..b.len() {
+        let ch: u8 = b[i]
+        if ch < 0x20u8 || ch > 0x7Eu8 {
+            fail Error.InvalidCharacter
+        }
+    }
+}
+
+priv fn parse_u64_digits(b: [u8]) -> u64 fails { Error } {
+    let acc: u64 = 0
+    for i in 0..b.len() {
+        let ch: u8 = b[i]
+        if ch < '0' || ch > '9' {
+            fail Error.InvalidField
+        }
+        acc = acc * 10 + (ch - '0').to_u64()
+    }
+    acc
+}
+
+priv fn validate_yymmdd(b: [u8]) fails { Error } {
+    if b.len() != 6 || !is_all_digits(b) {
+        fail Error.InvalidDate
+    }
+    let mm: u64 = (b[2] - '0').to_u64() * 10 + (b[3] - '0').to_u64()
+    let dd: u64 = (b[4] - '0').to_u64() * 10 + (b[5] - '0').to_u64()
+    if mm < 1 || mm > 12 || dd < 1 || dd > 31 {
+        fail Error.InvalidDate
+    }
+}
+
+priv fn validate_hhmm(b: [u8]) fails { Error } {
+    if b.len() != 4 || !is_all_digits(b) {
+        fail Error.InvalidTime
+    }
+    let hh: u64 = (b[0] - '0').to_u64() * 10 + (b[1] - '0').to_u64()
+    let mm: u64 = (b[2] - '0').to_u64() * 10 + (b[3] - '0').to_u64()
+    if hh > 23 || mm > 59 {
+        fail Error.InvalidTime
+    }
+}
+
+priv fn validate_settlement_date_str(s: str) fails { Error } {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return
+    }
+    if b.len() != 3 || !is_all_digits(b) {
+        fail Error.InvalidDate
+    }
+    let julian: u64 = parse_u64_digits(b)?
+    if julian < 1 || julian > 366 {
+        fail Error.InvalidDate
+    }
+}
+
+priv fn validate_immediate_destination(s: str, verify_aba: bool) fails { Error } {
+    let b: [u8] = s
+    if b.len() != 10 || b[0] != ' ' {
+        fail Error.InvalidAbaRouting
+    }
+    if verify_aba {
+        if !validate_aba_bytes(b[1..10]) {
+            fail Error.InvalidAbaRouting
+        }
+    } else if !is_all_digits(b[1..10]) {
+        fail Error.InvalidAbaRouting
+    }
+}
+
+priv fn validate_immediate_origin(s: str) fails { Error } {
+    let b: [u8] = s
+    if b.len() != 10 {
+        fail Error.InvalidField
+    }
+    if b[0] == ' ' {
+        if !is_all_digits(b[1..10]) {
+            fail Error.InvalidField
+        }
+    } else if !is_all_digits(b) {
+        fail Error.InvalidField
+    }
+}
+
+priv fn validate_file_id_modifier(s: str) fails { Error } {
+    let b: [u8] = s
+    if b.len() != 1 {
+        fail Error.InvalidField
+    }
+    let ch: u8 = b[0]
+    let is_upper: bool = ch >= 'A' && ch <= 'Z'
+    let is_digit: bool = ch >= '0' && ch <= '9'
+    if !is_upper && !is_digit {
+        fail Error.InvalidField
+    }
+}
+
+priv fn validate_originator_status(s: str) fails { Error } {
+    let b: [u8] = s
+    if b.len() != 1 {
+        fail Error.InvalidField
+    }
+    let ch: u8 = b[0]
+    if ch != '0' && ch != '1' && ch != '2' {
+        fail Error.InvalidField
+    }
+}
+
+priv fn slice_trimmed_ascii(b: [u8]) -> str fails { Error } {
+    validate_printable_ascii(b)?
+    let end: u64 = b.len()
+    while end != 0 && b[end - 1] == ' ' {
+        end -= 1
+    }
+    std.text.from_utf8_slice(b[0..end]) ?? fail Error.InvalidCharacter
+}
+
+priv fn slice_exact_ascii(b: [u8]) -> str fails { Error } {
+    validate_printable_ascii(b)?
+    std.text.from_utf8_slice(b) ?? fail Error.InvalidCharacter
+}
+
+priv fn validate_ascii_field(s: str, min_len: u64, max_len: u64) fails { Error } {
+    let b: [u8] = s
+    if b.len() < min_len {
+        fail Error.InvalidField
+    }
+    if b.len() > max_len {
+        fail Error.FieldTooLong
+    }
+    validate_printable_ascii(b)?
+}
+
+priv fn push_zero_padded_u64(mut out: std.bytes.Bytes, value: u64, width: u64) {
+    let digits: [u8; 16] = ['0'; 16]
+    let v: u64 = value
+    for i in 0..width {
+        let pos: u64 = width - 1 - i
+        digits[pos] = '0' + (v % 10).to_u8()
+        v = v / 10
+    }
+    for i in 0..width {
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn push_right_padded_str(mut out: std.bytes.Bytes, s: str, width: u64) {
+    let b: [u8] = s
+    out.push_bytes(b)
+    for _ in b.len()..width {
+        out.push_byte(' ')
+    }
+}
+
+priv fn push_spaces(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0..count {
+        out.push_byte(' ')
+    }
+}
+
+priv fn push_padding_record(mut out: std.bytes.Bytes) {
+    for _ in 0..RECORD_LEN {
+        out.push_byte('9')
+    }
+    out.push_byte('\n')
+}

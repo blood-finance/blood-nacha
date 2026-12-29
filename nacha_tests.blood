@@ -1,0 +1,1391 @@
+namespace blood_nacha
+
+// =============================================================================
+// Test Helpers
+// =============================================================================
+
+priv fn sample_header() -> FileHeader {
+    FileHeader {
+        immediate_destination: " 021000021",
+        immediate_origin: "1234567890",
+        file_creation_date: "261229",
+        file_creation_time: "0930",
+        file_id_modifier: "A",
+        immediate_destination_name: "JPMORGAN CHASE",
+        immediate_origin_name: "ACME CORP",
+        reference_code: "BATCH001",
+    }
+}
+
+priv fn sample_batch_header(sc: ServiceClass, batch_num: u64) -> BatchHeader {
+    BatchHeader {
+        service_class: sc,
+        company_name: "ACME CORP",
+        company_discretionary_data: "PAYROLL RUN",
+        company_id: "1234567890",
+        sec_code: SecCode.Ppd,
+        company_entry_description: "PAYROLL",
+        company_descriptive_date: "DEC 26",
+        effective_entry_date: "261230",
+        settlement_date: "",
+        originator_status_code: "1",
+        odfi_id: "02100002",
+        batch_number: batch_num,
+    }
+}
+
+priv fn make_trace(odfi8: str, seq: u64) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(15)
+    buf.push_str(odfi8)
+    push_zero_padded_u64(mut buf, seq, 7)
+    buf.to_str() ?? "021000020000001"
+}
+
+priv fn sample_entry(tc: TransactionCode, routing: str, amount: u64, seq: u64) -> EntryDetail {
+    EntryDetail {
+        transaction_code: tc,
+        rdfi_routing: routing.clone(),
+        dfi_account_number: "9876543210",
+        amount_cents: amount,
+        individual_id: "EMP-1001",
+        individual_name: "ALICE SMITH",
+        discretionary_data: "S1",
+        trace_number: make_trace("02100002", seq),
+        addenda: [],
+    }
+}
+
+priv fn replace_byte(s: str, idx: u64, ch: u8) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        if i == idx {
+            out.push_byte(ch)
+        } else {
+            out.push_byte(b[i])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn replace_slice(s: str, start: u64, replacement: str) -> str {
+    let b: [u8] = s
+    let rb: [u8] = replacement
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        if i >= start && i < start + rb.len() {
+            out.push_byte(rb[i - start])
+        } else {
+            out.push_byte(b[i])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// =============================================================================
+// 1. ABA Routing Number Mod-10 Validation & Check-Digit Computation
+// =============================================================================
+
+test "validate_aba_routing and compute_aba_check_digit cover mod-10 weights and boundaries" {
+    let valid_abas: [str; 8] = [
+        "021000021", // JPMorgan Chase NY
+        "121000358", // Bank of America CA
+        "121042882", // Wells Fargo CA
+        "011000015", // Federal Reserve Boston
+        "000000000", // All zeros (check digit 0)
+        "999999992", // Max 8-digit RDFI with check digit 2
+        "000001012", // Exact wraparound helper
+        "071000013", // Federal Reserve Chicago
+    ]
+    for i in 0..8 {
+        let aba: str = valid_abas[i]
+        assert validate_aba_routing(aba)
+        let prefix8: str = aba[0..8].clone()
+        let expected_chk: u8 = (aba.byte(8) - '0')
+        assert compute_aba_check_digit(prefix8)? == expected_chk
+
+        // Perturbing EVERY digit position 0..8 by +1 (mod 10) MUST fail mod-10!
+        // Because gcd(3,10)=gcd(7,10)=gcd(1,10)=1, any single-digit change breaks checksum.
+        for pos in 0..9 {
+            let cur_d: u8 = aba.byte(pos) - '0'
+            let next_d: u8 = (cur_d + 1u8) % 10u8
+            let bad: str = replace_byte(aba, pos, '0' + next_d)
+            assert !validate_aba_routing(bad)
+        }
+    }
+
+    // Cover every check digit 0..=9 from compute_aba_check_digit
+    for d in 0..10 {
+        let p8: str = replace_byte("00000000", 2, '0' + d.to_u8())
+        let chk: u8 = compute_aba_check_digit(p8)?
+        let expected: u8 = ((10 - d) % 10).to_u8()
+        assert chk == expected
+        let full_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9)
+        full_buf.push_str(p8)
+        full_buf.push_byte('0' + chk)
+        assert validate_aba_routing(full_buf.to_str() ?? "")
+    }
+
+    // Length & non-ASCII-digit boundary rejections ('/' = 0x2F, ':' = 0x3A)
+    assert !validate_aba_routing("")
+    assert !validate_aba_routing("02100002")
+    assert !validate_aba_routing("0210000210")
+    assert !validate_aba_routing("02100002/")
+    assert !validate_aba_routing("02100002:")
+    assert !validate_aba_routing(" 21000021")
+    assert !validate_aba_routing("02100002A")
+
+    assert (try compute_aba_check_digit("")) == .Err(Error.InvalidAbaRouting)
+    assert (try compute_aba_check_digit("0210000")) == .Err(Error.InvalidAbaRouting)
+    assert (try compute_aba_check_digit("021000021")) == .Err(Error.InvalidAbaRouting)
+    assert (try compute_aba_check_digit("0210000/")) == .Err(Error.InvalidAbaRouting)
+    assert (try compute_aba_check_digit("0210000:")) == .Err(Error.InvalidAbaRouting)
+}
+
+// =============================================================================
+// 2. Enum Wire Codes, Parsing, and Transaction Code Predicates
+// =============================================================================
+
+test "all NACHA enums roundtrip wire codes and reject invalid codes" {
+    let scs: [ServiceClass; 3] = [ServiceClass.Mixed, ServiceClass.CreditsOnly, ServiceClass.DebitsOnly]
+    let sc_codes: [str; 3] = ["200", "220", "225"]
+    for i in 0..3 {
+        assert scs[i].code() == sc_codes[i]
+        assert ServiceClass.parse(sc_codes[i])? == scs[i]
+    }
+    assert (try ServiceClass.parse("280")) == .Err(Error.InvalidServiceClass)
+    assert (try ServiceClass.parse("")) == .Err(Error.InvalidServiceClass)
+
+    let secs: [SecCode; 10] = [
+        SecCode.Ppd, SecCode.Ccd, SecCode.Web, SecCode.Ctx, SecCode.Iat,
+        SecCode.Tel, SecCode.Arc, SecCode.Pop, SecCode.Rck, SecCode.Cor,
+    ]
+    let sec_codes: [str; 10] = ["PPD", "CCD", "WEB", "CTX", "IAT", "TEL", "ARC", "POP", "RCK", "COR"]
+    for i in 0..10 {
+        assert secs[i].code() == sec_codes[i]
+        assert SecCode.parse(sec_codes[i])? == secs[i]
+    }
+    assert (try SecCode.parse("XYZ")) == .Err(Error.InvalidSecCode)
+    assert (try SecCode.parse("ppd")) == .Err(Error.InvalidSecCode)
+
+    let tcs: [TransactionCode; 12] = [
+        TransactionCode.CheckingCredit,
+        TransactionCode.CheckingCreditPrenote,
+        TransactionCode.CheckingCreditZeroDollar,
+        TransactionCode.CheckingDebit,
+        TransactionCode.CheckingDebitPrenote,
+        TransactionCode.CheckingDebitZeroDollar,
+        TransactionCode.SavingsCredit,
+        TransactionCode.SavingsCreditPrenote,
+        TransactionCode.SavingsCreditZeroDollar,
+        TransactionCode.SavingsDebit,
+        TransactionCode.SavingsDebitPrenote,
+        TransactionCode.SavingsDebitZeroDollar,
+    ]
+    let tc_codes: [str; 12] = ["22", "23", "24", "27", "28", "29", "32", "33", "34", "37", "38", "39"]
+    let tc_is_credit: [bool; 12] = [true, true, true, false, false, false, true, true, true, false, false, false]
+    let tc_zero_only: [bool; 12] = [false, true, true, false, true, true, false, true, true, false, true, true]
+    for i in 0..12 {
+        assert tcs[i].code() == tc_codes[i]
+        assert TransactionCode.parse(tc_codes[i])? == tcs[i]
+        assert tcs[i].is_credit() == tc_is_credit[i]
+        assert tcs[i].is_debit() == !tc_is_credit[i]
+        assert tcs[i].requires_zero_amount() == tc_zero_only[i]
+    }
+    assert (try TransactionCode.parse("21")) == .Err(Error.InvalidTransactionCode)
+    assert (try TransactionCode.parse("52")) == .Err(Error.InvalidTransactionCode)
+
+    let ats: [AddendaTypeCode; 3] = [
+        AddendaTypeCode.PaymentRelated,
+        AddendaTypeCode.NotificationOfChange,
+        AddendaTypeCode.Return,
+    ]
+    let at_codes: [str; 3] = ["05", "98", "99"]
+    for i in 0..3 {
+        assert ats[i].code() == at_codes[i]
+        assert AddendaTypeCode.parse(at_codes[i])? == ats[i]
+    }
+    assert (try AddendaTypeCode.parse("02")) == .Err(Error.InvalidAddendaType)
+}
+
+// =============================================================================
+// 3. Golden Multi-Batch Vector, Exact 94-Byte Layout, CRLF, and ParseOptions
+// =============================================================================
+
+test "golden multi-batch NACHA file roundtrips byte-for-byte with exact 94-byte records and CRLF support" {
+    let e1: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingCredit,
+        rdfi_routing: "121000358",
+        dfi_account_number: "000111222333",
+        amount_cents: 250_075,
+        individual_id: "EMP-001",
+        individual_name: "JANE DOE",
+        discretionary_data: "01",
+        trace_number: make_trace("02100002", 1),
+        addenda: [
+            AddendaRecord {
+                addenda_type: AddendaTypeCode.PaymentRelated,
+                payment_related_info: "RMR*IV*INV-2026-001**2500.75\\",
+                addenda_sequence_number: 1,
+                entry_detail_sequence_number: 1,
+            },
+            AddendaRecord {
+                addenda_type: AddendaTypeCode.PaymentRelated,
+                payment_related_info: "NTE*PAY*DECEMBER PAYROLL",
+                addenda_sequence_number: 2,
+                entry_detail_sequence_number: 1,
+            },
+        ],
+    }
+    let e2: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.SavingsCreditPrenote,
+        rdfi_routing: "121042882",
+        dfi_account_number: "555000111",
+        amount_cents: 0,
+        individual_id: "EMP-002",
+        individual_name: "BOB JONES",
+        discretionary_data: "",
+        trace_number: make_trace("02100002", 2),
+        addenda: [],
+    }
+    let b1: Batch = Batch {
+        header: BatchHeader {
+            service_class: ServiceClass.CreditsOnly,
+            company_name: "ACME PAYROLL",
+            company_discretionary_data: "DEC-2026",
+            company_id: "1234567890",
+            sec_code: SecCode.Ppd,
+            company_entry_description: "PAYROLL",
+            company_descriptive_date: "261229",
+            effective_entry_date: "261230",
+            settlement_date: "364",
+            originator_status_code: "1",
+            odfi_id: "02100002",
+            batch_number: 1,
+        },
+        entries: [e1, e2],
+        message_auth_code: "MAC-TOKEN-01",
+    }
+
+    let e3: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingDebit,
+        rdfi_routing: "011000015",
+        dfi_account_number: "777888999",
+        amount_cents: 99_900,
+        individual_id: "CUST-42",
+        individual_name: "WIDGET LLC",
+        discretionary_data: "R ",
+        trace_number: make_trace("02100002", 3),
+        addenda: [
+            AddendaRecord {
+                addenda_type: AddendaTypeCode.Return,
+                payment_related_info: "R01021000020000003      01100001",
+                addenda_sequence_number: 0,
+                entry_detail_sequence_number: 3,
+            },
+        ],
+    }
+    let b2: Batch = Batch {
+        header: BatchHeader {
+            service_class: ServiceClass.DebitsOnly,
+            company_name: "ACME BILLING",
+            company_discretionary_data: "",
+            company_id: "9876543210",
+            sec_code: SecCode.Ccd,
+            company_entry_description: "INVOICE",
+            company_descriptive_date: "",
+            effective_entry_date: "261231",
+            settlement_date: "",
+            originator_status_code: "2",
+            odfi_id: "02100002",
+            batch_number: 2,
+        },
+        entries: [e3],
+        message_auth_code: "",
+    }
+
+    let file: NachaFile = NachaFile {
+        header: FileHeader {
+            immediate_destination: " 021000021",
+            immediate_origin: " 121042882",
+            file_creation_date: "261229",
+            file_creation_time: "",
+            file_id_modifier: "9",
+            immediate_destination_name: "JPMORGAN CHASE",
+            immediate_origin_name: "ACME HOLDINGS",
+            reference_code: "",
+        },
+        batches: [b1, b2],
+    }
+
+    // Verify exact pre-computed controls:
+    // Non-pad records: 1 (FH) + [1 (BH) + 2 (E) + 2 (A) + 1 (BC)] + [1 (BH) + 1 (E) + 1 (A) + 1 (BC)] + 1 (FC) = 12
+    // Blocks: ceil(12 / 10) = 2 -> 20 total lines (8 padding lines)
+    let fc: FileControl = compute_file_control(file)?
+    assert fc.batch_count == 2
+    assert fc.block_count == 2
+    assert fc.entry_addenda_count == 6
+    assert fc.entry_hash == (12100035 + 12104288 + 1100001)
+    assert fc.total_debit_cents == 99_900
+    assert fc.total_credit_cents == 250_075
+
+    let wire: str = encode_file(file)?
+    let wire_bytes: Vec<u8> = encode_file_bytes(file)?
+    assert wire.len() == 20 * 95
+    assert wire_bytes.len() == wire.len()
+
+    // Check line 0 (File Header) exact fixed-width positions
+    assert wire[0..94] == "101 021000021 121042882261229    9094101JPMORGAN CHASE         ACME HOLDINGS                  "
+    // Check line 11 (File Control) exact fixed-width positions
+    let fc_start: u64 = 11 * 95
+    assert wire[fc_start..(fc_start + 55)] == "9000002000002000000060025304324000000099900000000250075"
+
+    // Parse back LF wire -> exact equality (note discretionary_data "R " trims trailing space to "R")
+    let parsed: ParsedFile = parse_file(wire)?
+    assert parsed.file_control == fc
+    assert parsed.batch_controls.len() == 2
+    assert parsed.batch_controls[0].entry_addenda_count == 4
+    assert parsed.batch_controls[0].entry_hash == 12100035 + 12104288
+    assert parsed.batch_controls[0].total_credit_cents == 250_075
+    assert parsed.batch_controls[0].total_debit_cents == 0
+    assert parsed.batch_controls[0].message_auth_code == "MAC-TOKEN-01"
+    assert parsed.batch_controls[1].entry_addenda_count == 2
+    assert parsed.batch_controls[1].entry_hash == 1100001
+    assert parsed.batch_controls[1].total_debit_cents == 99_900
+    assert parsed.batch_controls[1].total_credit_cents == 0
+    assert parsed.file.batches[1].entries[0].discretionary_data == "R"
+    assert parsed.file.batches[0].entries[0].addenda.len() == 2
+    assert parsed.file.batches[1].entries[0].addenda.len() == 1
+    assert parsed.file.header == file.header
+
+    // Convert LF to CRLF and verify parse_file produces identical ParsedFile
+    let crlf_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(wire.len() + 20)
+    let wb: [u8] = wire
+    for i in 0..wb.len() {
+        if wb[i] == '\n' {
+            crlf_buf.push_byte('\r')
+        }
+        crlf_buf.push_byte(wb[i])
+    }
+    let crlf_wire: str = crlf_buf.to_str() ?? ""
+    assert parse_file(crlf_wire)? == parsed
+
+    // Strip final trailing LF (no trailing newline at EOF) -> still parses identically!
+    let no_eof_nl: str = wire[0..(wire.len() - 1)].clone()
+    assert parse_file(no_eof_nl)? == parsed
+
+    // ParseOptions: relaxed_header_aba accepts invalid mod-10 Immediate Destination (still 9 digits), strict rejects it!
+    let bad_hdr_file: NachaFile = NachaFile {
+        header: FileHeader {
+            immediate_destination: " 021000022", // invalid ABA mod-10
+            immediate_origin: "1234567890",
+            file_creation_date: "261229",
+            file_creation_time: "2359",
+            file_id_modifier: "Z",
+            immediate_destination_name: "TEST",
+            immediate_origin_name: "TEST",
+            reference_code: "00000000",
+        },
+        batches: [],
+    }
+    assert (try encode_file(bad_hdr_file)) == .Err(Error.InvalidAbaRouting)
+    let relaxed_wire: str = encode_file_with_options(bad_hdr_file, ParseOptions.relaxed_header_aba())?
+    assert (try parse_file(relaxed_wire)) == .Err(Error.InvalidAbaRouting)
+    let relaxed_parsed: ParsedFile = parse_file_with_options(relaxed_wire, ParseOptions.relaxed_header_aba())?
+    assert relaxed_parsed.file == bad_hdr_file
+    assert relaxed_parsed.file_control.batch_count == 0
+    assert relaxed_parsed.file_control.block_count == 1
+    // Even relaxed header ABA MUST reject non-digits in immediate destination
+    let non_digit_dest: str = replace_byte(relaxed_wire, 12, 'X')
+    assert (try parse_file_with_options(non_digit_dest, ParseOptions.relaxed_header_aba())) == .Err(Error.InvalidAbaRouting)
+}
+
+// =============================================================================
+// 4. Entry Hash Exact Modulo 10^10 Wraparound (Batch & File Level)
+// =============================================================================
+
+test "entry hash wraps modulo 10_000_000_000 within a batch and across multiple batches" {
+    // 100 entries with RDFI 99999999 (ABA 999999992) + 1 entry with RDFI 00000101 (ABA 000001012):
+    // 100 * 99_999_999 + 101 = 10_000_000_001 -> mod 10^10 = 1!
+    let entries1: Vec<EntryDetail> = []
+    for i in 0..100 {
+        entries1.push(sample_entry(TransactionCode.CheckingCredit, "999999992", 100, i + 1))
+    }
+    entries1.push(sample_entry(TransactionCode.CheckingCredit, "000001012", 100, 101))
+
+    let b1: Batch = Batch {
+        header: sample_batch_header(ServiceClass.CreditsOnly, 1),
+        entries: entries1,
+        message_auth_code: "",
+    }
+    let bc1: BatchControl = compute_batch_control(b1)?
+    assert bc1.entry_hash == 1
+    assert bc1.entry_addenda_count == 101
+
+    // Now test File Control Entry Hash wraparound across two batches (each with hash 6_099_999_939):
+    // 61 * 99_999_999 = 6_099_999_939; 2 * 6_099_999_939 = 12_199_999_878 -> mod 10^10 = 2_199_999_878!
+    let entries_a: Vec<EntryDetail> = []
+    let entries_b: Vec<EntryDetail> = []
+    for i in 0..61 {
+        entries_a.push(sample_entry(TransactionCode.CheckingCredit, "999999992", 10, i + 1))
+        entries_b.push(sample_entry(TransactionCode.CheckingDebit, "999999992", 20, i + 1))
+    }
+    let file_wrap: NachaFile = NachaFile {
+        header: sample_header(),
+        batches: [
+            Batch {
+                header: sample_batch_header(ServiceClass.CreditsOnly, 1),
+                entries: entries_a,
+                message_auth_code: "",
+            },
+            Batch {
+                header: sample_batch_header(ServiceClass.DebitsOnly, 2),
+                entries: entries_b,
+                message_auth_code: "",
+            },
+        ],
+    }
+    let wire: str = encode_file(file_wrap)?
+    let parsed: ParsedFile = parse_file(wire)?
+    assert parsed.batch_controls[0].entry_hash == 6_099_999_939
+    assert parsed.batch_controls[1].entry_hash == 6_099_999_939
+    assert parsed.file_control.entry_hash == 2_199_999_878
+
+    // Also roundtrip the single-batch wraparound file (hash == 1)
+    let file_single: NachaFile = NachaFile {
+        header: sample_header(),
+        batches: [b1],
+    }
+    let wire1: str = encode_file(file_single)?
+    let parsed1: ParsedFile = parse_file(wire1)?
+    assert parsed1.batch_controls[0].entry_hash == 1
+    assert parsed1.file_control.entry_hash == 1
+}
+
+// =============================================================================
+// 5. Exact Integer Cents & Control Amount Overflow Boundaries (Encode & Parse)
+// =============================================================================
+
+test "control amount overflow enforces exact 12-digit ceiling (999_999_999_999 cents) on encode and parse" {
+    // Exact single-entry maximum (9_999_999_999) succeeds; +1 fails FieldTooLong.
+    let too_big_entry: EntryDetail = sample_entry(TransactionCode.CheckingCredit, "021000021", MAX_ENTRY_AMOUNT_CENTS + 1, 1)
+    let b_too_big: Batch = Batch {
+        header: sample_batch_header(ServiceClass.CreditsOnly, 1),
+        entries: [too_big_entry],
+        message_auth_code: "",
+    }
+    assert (try compute_batch_control(b_too_big)) == .Err(Error.FieldTooLong)
+
+    // Exact batch credit ceiling: 100 * 9_999_999_999 + 99 = 999_999_999_999 succeeds!
+    let max_credits: Vec<EntryDetail> = []
+    for i in 0..100 {
+        max_credits.push(sample_entry(TransactionCode.CheckingCredit, "021000021", MAX_ENTRY_AMOUNT_CENTS, i + 1))
+    }
+    max_credits.push(sample_entry(TransactionCode.CheckingCredit, "021000021", 99, 101))
+    let b_exact_credit: Batch = Batch {
+        header: sample_batch_header(ServiceClass.CreditsOnly, 1),
+        entries: max_credits,
+        message_auth_code: "",
+    }
+    let wire_exact_c: str = encode_file(NachaFile { header: sample_header(), batches: [b_exact_credit] })?
+    let parsed_exact_c: ParsedFile = parse_file(wire_exact_c)?
+    assert parsed_exact_c.file_control.total_credit_cents == MAX_CONTROL_AMOUNT_CENTS
+
+    // +1 cent over batch credit ceiling fails ControlAmountOverflow on encode
+    let over_credits: Vec<EntryDetail> = []
+    for i in 0..100 {
+        over_credits.push(sample_entry(TransactionCode.CheckingCredit, "021000021", MAX_ENTRY_AMOUNT_CENTS, i + 1))
+    }
+    over_credits.push(sample_entry(TransactionCode.CheckingCredit, "021000021", 100, 101))
+    assert (try compute_batch_control(Batch {
+        header: sample_batch_header(ServiceClass.CreditsOnly, 1),
+        entries: over_credits,
+        message_auth_code: "",
+    })) == .Err(Error.ControlAmountOverflow)
+
+    // Parse-side batch credit overflow: bump the 101st entry in wire_exact_c from 99 to 100
+    let entry101_start: u64 = (2 + 100) * 95
+    let wire_over_c: str = replace_slice(wire_exact_c, entry101_start + 29, "0000000100")
+    assert (try parse_file(wire_over_c)) == .Err(Error.ControlAmountOverflow)
+
+    // Exact batch debit ceiling + overflow on encode & parse
+    let max_debits: Vec<EntryDetail> = []
+    for i in 0..100 {
+        max_debits.push(sample_entry(TransactionCode.CheckingDebit, "021000021", MAX_ENTRY_AMOUNT_CENTS, i + 1))
+    }
+    max_debits.push(sample_entry(TransactionCode.CheckingDebit, "021000021", 99, 101))
+    let wire_exact_d: str = encode_file(NachaFile {
+        header: sample_header(),
+        batches: [Batch { header: sample_batch_header(ServiceClass.DebitsOnly, 1), entries: max_debits, message_auth_code: "" }],
+    })?
+    assert parse_file(wire_exact_d)?.file_control.total_debit_cents == MAX_CONTROL_AMOUNT_CENTS
+    let wire_over_d: str = replace_slice(wire_exact_d, entry101_start + 29, "0000000100")
+    assert (try parse_file(wire_over_d)) == .Err(Error.ControlAmountOverflow)
+
+    let over_debits: Vec<EntryDetail> = []
+    for i in 0..100 {
+        over_debits.push(sample_entry(TransactionCode.CheckingDebit, "021000021", MAX_ENTRY_AMOUNT_CENTS, i + 1))
+    }
+    over_debits.push(sample_entry(TransactionCode.CheckingDebit, "021000021", 100, 101))
+    assert (try compute_batch_control(Batch {
+        header: sample_batch_header(ServiceClass.DebitsOnly, 1),
+        entries: over_debits,
+        message_auth_code: "",
+    })) == .Err(Error.ControlAmountOverflow)
+
+    // File-level credit & debit overflow across 2 valid batches (each <= MAX_CONTROL_AMOUNT_CENTS, sum > MAX_CONTROL_AMOUNT_CENTS)
+    let half_c1: Vec<EntryDetail> = []
+    let half_c2: Vec<EntryDetail> = []
+    for i in 0..51 {
+        half_c1.push(sample_entry(TransactionCode.CheckingCredit, "021000021", MAX_ENTRY_AMOUNT_CENTS, i + 1))
+        half_c2.push(sample_entry(TransactionCode.CheckingCredit, "021000021", MAX_ENTRY_AMOUNT_CENTS, i + 1))
+    }
+    let b_half_c1: Batch = Batch { header: sample_batch_header(ServiceClass.CreditsOnly, 1), entries: half_c1, message_auth_code: "" }
+    let b_half_c2: Batch = Batch { header: sample_batch_header(ServiceClass.CreditsOnly, 2), entries: half_c2, message_auth_code: "" }
+    assert (try compute_file_control(NachaFile { header: sample_header(), batches: [b_half_c1.clone(), b_half_c2.clone()] })) == .Err(Error.ControlAmountOverflow)
+
+    let half_d1: Vec<EntryDetail> = []
+    let half_d2: Vec<EntryDetail> = []
+    for i in 0..51 {
+        half_d1.push(sample_entry(TransactionCode.CheckingDebit, "021000021", MAX_ENTRY_AMOUNT_CENTS, i + 1))
+        half_d2.push(sample_entry(TransactionCode.CheckingDebit, "021000021", MAX_ENTRY_AMOUNT_CENTS, i + 1))
+    }
+    let b_half_d1: Batch = Batch { header: sample_batch_header(ServiceClass.DebitsOnly, 1), entries: half_d1, message_auth_code: "" }
+    let b_half_d2: Batch = Batch { header: sample_batch_header(ServiceClass.DebitsOnly, 2), entries: half_d2, message_auth_code: "" }
+    assert (try compute_file_control(NachaFile { header: sample_header(), batches: [b_half_d1.clone(), b_half_d2.clone()] })) == .Err(Error.ControlAmountOverflow)
+
+    // Parse-side file-level credit and debit overflow across 2 valid batches:
+    // Encode 1-batch files for half_c1 and half_c2, stitch into a 2-batch wire file.
+    let w_c1: str = encode_file(NachaFile { header: sample_header(), batches: [b_half_c1] })?
+    let w_c2: str = encode_file(NachaFile { header: sample_header(), batches: [b_half_c2] })?
+    let stitch_c: std.bytes.Bytes = std.bytes.Bytes.with_capacity(w_c1.len() + w_c2.len())
+    stitch_c.push_str(w_c1[0..(54 * 95)]) // FH + BH1 + 51 entries + BC1
+    stitch_c.push_str(w_c2[95..(54 * 95)]) // BH2 + 51 entries + BC2
+    stitch_c.push_str(w_c1[(54 * 95)..w_c1.len()]) // FC + pads
+    assert (try parse_file(stitch_c.to_str() ?? "")) == .Err(Error.ControlAmountOverflow)
+
+    let w_d1: str = encode_file(NachaFile { header: sample_header(), batches: [b_half_d1] })?
+    let w_d2: str = encode_file(NachaFile { header: sample_header(), batches: [b_half_d2] })?
+    let stitch_d: std.bytes.Bytes = std.bytes.Bytes.with_capacity(w_d1.len() + w_d2.len())
+    stitch_d.push_str(w_d1[0..(54 * 95)])
+    stitch_d.push_str(w_d2[95..(54 * 95)])
+    stitch_d.push_str(w_d1[(54 * 95)..w_d1.len()])
+    assert (try parse_file(stitch_d.to_str() ?? "")) == .Err(Error.ControlAmountOverflow)
+}
+
+// =============================================================================
+// 6. Service Class & Prenote/Zero-Dollar Enforcement (Encode & Parse)
+// =============================================================================
+
+test "service class and prenote zero-amount rules enforced on both encode and parse" {
+    // 220 CreditsOnly forbids debits
+    let b220_bad: Batch = Batch {
+        header: sample_batch_header(ServiceClass.CreditsOnly, 1),
+        entries: [sample_entry(TransactionCode.CheckingDebit, "021000021", 500, 1)],
+        message_auth_code: "",
+    }
+    assert (try compute_batch_control(b220_bad)) == .Err(Error.ServiceClassViolation)
+
+    // 225 DebitsOnly forbids credits
+    let b225_bad: Batch = Batch {
+        header: sample_batch_header(ServiceClass.DebitsOnly, 1),
+        entries: [sample_entry(TransactionCode.SavingsCredit, "021000021", 500, 1)],
+        message_auth_code: "",
+    }
+    assert (try compute_batch_control(b225_bad)) == .Err(Error.ServiceClassViolation)
+
+    // Prenote with non-zero amount fails NonZeroPrenoteAmount
+    let b_prenote_bad: Batch = Batch {
+        header: sample_batch_header(ServiceClass.Mixed, 1),
+        entries: [sample_entry(TransactionCode.CheckingDebitPrenote, "021000021", 1, 1)],
+        message_auth_code: "",
+    }
+    assert (try compute_batch_control(b_prenote_bad)) == .Err(Error.NonZeroPrenoteAmount)
+
+    // Parse-side checks: encode valid Mixed file, mutate Batch Header to 220 / 225 or entry to prenote non-zero
+    let mixed_wire: str = encode_file(NachaFile {
+        header: sample_header(),
+        batches: [
+            Batch {
+                header: sample_batch_header(ServiceClass.Mixed, 1),
+                entries: [
+                    sample_entry(TransactionCode.CheckingCredit, "021000021", 1000, 1),
+                    sample_entry(TransactionCode.CheckingDebit, "121000358", 500, 2),
+                ],
+                message_auth_code: "",
+            },
+        ],
+    })?
+    // Mutate BH service class (line 1, pos 1..4) to "220" -> debit entry 2 fails ServiceClassViolation
+    assert (try parse_file(replace_slice(mixed_wire, 95 + 1, "220"))) == .Err(Error.ServiceClassViolation)
+    // Mutate BH service class to "225" -> credit entry 1 fails ServiceClassViolation
+    assert (try parse_file(replace_slice(mixed_wire, 95 + 1, "225"))) == .Err(Error.ServiceClassViolation)
+    // Mutate entry 1 transaction code (line 2, pos 1..3) to "23" (prenote) with amount 1000 -> NonZeroPrenoteAmount
+    assert (try parse_file(replace_slice(mixed_wire, 2 * 95 + 1, "23"))) == .Err(Error.NonZeroPrenoteAmount)
+}
+
+// =============================================================================
+// 7. Addenda Linkage & Sequence Rules (05, 98, 99)
+// =============================================================================
+
+test "addenda linkage, 05 sequential numbering, and 98/99 NOC/Return rules enforced on encode and parse" {
+    // Valid NOC (98) with sequence 9999 (boundary)
+    let noc_entry: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingCreditZeroDollar,
+        rdfi_routing: "021000021",
+        dfi_account_number: "123456",
+        amount_cents: 0,
+        individual_id: "ID1",
+        individual_name: "NAME",
+        discretionary_data: "",
+        trace_number: make_trace("02100002", 42),
+        addenda: [
+            AddendaRecord {
+                addenda_type: AddendaTypeCode.NotificationOfChange,
+                payment_related_info: "C01CORRECTED ACCOUNT NUMBER",
+                addenda_sequence_number: MAX_ADDENDA_SEQ,
+                entry_detail_sequence_number: 42,
+            },
+        ],
+    }
+    let noc_wire: str = encode_file(NachaFile {
+        header: sample_header(),
+        batches: [Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [noc_entry], message_auth_code: "" }],
+    })?
+    assert parse_file(noc_wire)?.file.batches[0].entries[0].addenda[0].addenda_type == AddendaTypeCode.NotificationOfChange
+
+    // Encode errors: addenda_sequence_number > 9999, wrong entry_detail_sequence_number, bad 05 seq (0 or 2)
+    let bad_seq_overflow: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingCredit,
+        rdfi_routing: "021000021",
+        dfi_account_number: "123456",
+        amount_cents: 100,
+        individual_id: "",
+        individual_name: "",
+        discretionary_data: "",
+        trace_number: make_trace("02100002", 1),
+        addenda: [AddendaRecord { addenda_type: AddendaTypeCode.Return, payment_related_info: "R01", addenda_sequence_number: 10_000, entry_detail_sequence_number: 1 }],
+    }
+    assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [bad_seq_overflow], message_auth_code: "" })) == .Err(Error.FieldTooLong)
+
+    let bad_trace_link: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingCredit,
+        rdfi_routing: "021000021",
+        dfi_account_number: "123456",
+        amount_cents: 100,
+        individual_id: "",
+        individual_name: "",
+        discretionary_data: "",
+        trace_number: make_trace("02100002", 1),
+        addenda: [AddendaRecord { addenda_type: AddendaTypeCode.PaymentRelated, payment_related_info: "INFO", addenda_sequence_number: 1, entry_detail_sequence_number: 2 }],
+    }
+    assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [bad_trace_link], message_auth_code: "" })) == .Err(Error.AddendaSequenceMismatch)
+
+    let bad_05_seq: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingCredit,
+        rdfi_routing: "021000021",
+        dfi_account_number: "123456",
+        amount_cents: 100,
+        individual_id: "",
+        individual_name: "",
+        discretionary_data: "",
+        trace_number: make_trace("02100002", 1),
+        addenda: [AddendaRecord { addenda_type: AddendaTypeCode.PaymentRelated, payment_related_info: "INFO", addenda_sequence_number: 2, entry_detail_sequence_number: 1 }],
+    }
+    assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [bad_05_seq], message_auth_code: "" })) == .Err(Error.AddendaSequenceMismatch)
+
+    // Parse-side addenda linkage errors
+    let two_entries_wire: str = encode_file(NachaFile {
+        header: sample_header(),
+        batches: [
+            Batch {
+                header: sample_batch_header(ServiceClass.Mixed, 1),
+                entries: [
+                    sample_entry(TransactionCode.CheckingCredit, "021000021", 100, 1),
+                    sample_entry(TransactionCode.CheckingCredit, "121000358", 200, 2),
+                ],
+                message_auth_code: "",
+            },
+        ],
+    })?
+    // Entry 1 has indicator '1' followed immediately by Entry 2 -> MissingAddenda
+    assert (try parse_file(replace_byte(two_entries_wire, 2 * 95 + 78, '1'))) == .Err(Error.MissingAddenda)
+    // Entry 2 has indicator '1' followed immediately by Batch Control (Type 8) -> MissingAddenda
+    assert (try parse_file(replace_byte(two_entries_wire, 3 * 95 + 78, '1'))) == .Err(Error.MissingAddenda)
+
+    // Build a valid entry with 05 addenda, then corrupt indicator to '0', corrupt 05 seq, corrupt trace seq
+    let e_add: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingCredit,
+        rdfi_routing: "021000021",
+        dfi_account_number: "123456",
+        amount_cents: 100,
+        individual_id: "",
+        individual_name: "",
+        discretionary_data: "",
+        trace_number: make_trace("02100002", 7),
+        addenda: [
+            AddendaRecord { addenda_type: AddendaTypeCode.PaymentRelated, payment_related_info: "FIRST", addenda_sequence_number: 1, entry_detail_sequence_number: 7 },
+            AddendaRecord { addenda_type: AddendaTypeCode.PaymentRelated, payment_related_info: "SECOND", addenda_sequence_number: 2, entry_detail_sequence_number: 7 },
+        ],
+    }
+    let add_wire: str = encode_file(NachaFile {
+        header: sample_header(),
+        batches: [Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [e_add], message_auth_code: "" }],
+    })?
+    // Indicator flipped to '0' with following Type 7 -> UnexpectedAddenda
+    assert (try parse_file(replace_byte(add_wire, 2 * 95 + 78, '0'))) == .Err(Error.UnexpectedAddenda)
+    // Second 05 addenda sequence flipped from 0002 to 0003 -> AddendaSequenceMismatch
+    assert (try parse_file(replace_slice(add_wire, 4 * 95 + 83, "0003"))) == .Err(Error.AddendaSequenceMismatch)
+    // First addenda entry_detail_sequence_number flipped from 0000007 to 0000008 -> AddendaSequenceMismatch
+    assert (try parse_file(replace_slice(add_wire, 3 * 95 + 87, "0000008"))) == .Err(Error.AddendaSequenceMismatch)
+    // Orphan Type 7 directly after Type 5 (before any Type 6) -> UnexpectedAddenda
+    let orphan_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(add_wire.len())
+    orphan_buf.push_str(add_wire[0..(2 * 95)]) // FH + BH
+    orphan_buf.push_str(add_wire[(3 * 95)..(4 * 95)]) // Type 7 directly after BH!
+    orphan_buf.push_str(add_wire[(5 * 95)..add_wire.len()])
+    assert (try parse_file(orphan_buf.to_str() ?? "")) == .Err(Error.UnexpectedAddenda)
+}
+
+// =============================================================================
+// 8. Blocking-Factor 10 Padding, Line Framing, and Size Cap Edge Cases
+// =============================================================================
+
+test "blocking factor 10 padding covers 0..=9 pad lines and rejects framing/padding violations" {
+    // Test 0..=9 entries in a single batch -> non-pad records = 4..=13, hitting 0, 1, 2, ..., 9 pad lines!
+    for num_entries in 0..10 {
+        let entries: Vec<EntryDetail> = []
+        for i in 0..num_entries {
+            entries.push(sample_entry(TransactionCode.CheckingCredit, "021000021", 100, i + 1))
+        }
+        let f: NachaFile = NachaFile {
+            header: sample_header(),
+            batches: [Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries, message_auth_code: "" }],
+        }
+        let w: str = encode_file(f)?
+        let non_pad: u64 = 4 + num_entries
+        let expected_blocks: u64 = (non_pad + 9) / 10
+        assert w.len() == expected_blocks * 10 * 95
+        let parsed: ParsedFile = parse_file(w)?
+        assert parsed.file_control.block_count == expected_blocks
+        assert parsed.file.batches[0].entries.len() == num_entries
+    }
+
+    // Specific padding & framing failures using a 1-entry file (5 non-pad records -> 5 pad lines, 10 lines total)
+    let base_wire: str = encode_file(NachaFile {
+        header: sample_header(),
+        batches: [
+            Batch {
+                header: sample_batch_header(ServiceClass.Mixed, 1),
+                entries: [sample_entry(TransactionCode.CheckingCredit, "021000021", 100, 1)],
+                message_auth_code: "",
+            },
+        ],
+    })?
+    // Missing 1 padding line (4 instead of 5) -> InvalidPadding
+    assert (try parse_file(base_wire[0..(9 * 95)].clone())) == .Err(Error.InvalidPadding)
+    // Extra padding line (6 instead of 5) -> InvalidPadding
+    let extra_pad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_wire.len() + 95)
+    extra_pad.push_str(base_wire)
+    extra_pad.push_str(base_wire[(9 * 95)..(10 * 95)])
+    assert (try parse_file(extra_pad.to_str() ?? "")) == .Err(Error.InvalidPadding)
+    // Corrupted byte in padding line (index 0, middle, 93) -> InvalidPadding
+    assert (try parse_file(replace_byte(base_wire, 5 * 95, '8'))) == .Err(Error.InvalidPadding)
+    assert (try parse_file(replace_byte(base_wire, 5 * 95 + 47, '0'))) == .Err(Error.InvalidPadding)
+    assert (try parse_file(replace_byte(base_wire, 5 * 95 + 93, ' '))) == .Err(Error.InvalidPadding)
+
+    // Empty input, 93-byte line, 95-byte line, embedded newline, trailing blank line, bare CR, bare CR at EOF
+    assert (try parse_file("")) == .Err(Error.EmptyInput)
+    assert (try parse_file(base_wire[0..93].clone())) == .Err(Error.InvalidRecordLength)
+    assert (try parse_file(replace_byte(base_wire, 94, ' '))) == .Err(Error.InvalidRecordLength)
+    assert (try parse_file(replace_byte(base_wire, 40, '\n'))) == .Err(Error.InvalidRecordLength)
+    assert (try parse_file(replace_byte(base_wire, 40, '\r'))) == .Err(Error.InvalidRecordLength)
+    let trailing_blank: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_wire.len() + 1)
+    trailing_blank.push_str(base_wire)
+    trailing_blank.push_byte('\n')
+    assert (try parse_file(trailing_blank.to_str() ?? "")) == .Err(Error.InvalidRecordLength)
+    assert (try parse_file(replace_byte(base_wire, 94, '\r'))) == .Err(Error.InvalidLineEnding)
+    assert (try parse_file(replace_byte(base_wire, base_wire.len() - 1, '\r'))) == .Err(Error.InvalidLineEnding)
+
+    // MAX_NACHA_BYTES DoS cap on parse (MAX_NACHA_BYTES + 1 rejected) and encode
+    let oversized: Vec<u8> = []
+    for _ in 0..(MAX_NACHA_BYTES + 1) {
+        oversized.push('9')
+    }
+    assert (try parse_file_bytes(oversized, ParseOptions.strict())) == .Err(Error.MaxBytesExceeded)
+
+    // Exact encode & parse MAX_NACHA_BYTES boundary (1_045_000 bytes = 11_000 records = 10_996 entries + 4 control/header records)
+    let exact_max_entries: Vec<EntryDetail> = []
+    for i in 0..10_996 {
+        exact_max_entries.push(sample_entry(TransactionCode.CheckingCredit, "021000021", 1, i + 1))
+    }
+    let exact_max_wire: str = encode_file(NachaFile {
+        header: sample_header(),
+        batches: [Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: exact_max_entries, message_auth_code: "" }],
+    })?
+    assert exact_max_wire.len() == MAX_NACHA_BYTES
+    assert parse_file(exact_max_wire)?.file_control.entry_addenda_count == 10_996
+
+    // +1 entry pushes padded size to 11_010 * 95 = 1_045_950 > MAX_NACHA_BYTES
+    let over_max_entries: Vec<EntryDetail> = []
+    for i in 0..10_997 {
+        over_max_entries.push(sample_entry(TransactionCode.CheckingCredit, "021000021", 1, i + 1))
+    }
+    assert (try encode_file(NachaFile {
+        header: sample_header(),
+        batches: [Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: over_max_entries, message_auth_code: "" }],
+    })) == .Err(Error.MaxBytesExceeded)
+}
+
+// =============================================================================
+// 9. Batch Control, File Control Mismatches, and Record Ordering
+// =============================================================================
+
+test "every Batch Control and File Control mismatch and record ordering violation is rejected" {
+    let base: str = encode_file(NachaFile {
+        header: sample_header(),
+        batches: [
+            Batch {
+                header: sample_batch_header(ServiceClass.Mixed, 1),
+                entries: [
+                    sample_entry(TransactionCode.CheckingCredit, "021000021", 1000, 1),
+                    sample_entry(TransactionCode.CheckingDebit, "121000358", 500, 2),
+                ],
+                message_auth_code: "",
+            },
+        ],
+    })?
+    // Lines: 0=FH, 1=BH, 2=E1, 3=E2, 4=BC, 5=FC, 6..9=PAD
+    let bc: u64 = 4 * 95
+    let fc: u64 = 5 * 95
+
+    // Corrupt every single checked field of Type 8 Batch Control
+    assert (try parse_file(replace_slice(base, bc + 1, "220"))) == .Err(Error.BatchControlMismatch) // service class
+    assert (try parse_file(replace_slice(base, bc + 4, "000003"))) == .Err(Error.BatchControlMismatch) // count
+    assert (try parse_file(replace_slice(base, bc + 10, "0000000001"))) == .Err(Error.BatchControlMismatch) // hash
+    assert (try parse_file(replace_slice(base, bc + 20, "000000000501"))) == .Err(Error.BatchControlMismatch) // debit
+    assert (try parse_file(replace_slice(base, bc + 32, "000000001001"))) == .Err(Error.BatchControlMismatch) // credit
+    assert (try parse_file(replace_slice(base, bc + 44, "9999999999"))) == .Err(Error.BatchControlMismatch) // company_id
+    assert (try parse_file(replace_byte(base, bc + 73, 'X'))) == .Err(Error.InvalidField) // reserved non-space
+    assert (try parse_file(replace_byte(base, bc + 79, 'A'))) == .Err(Error.InvalidField) // odfi non-digit
+    assert (try parse_file(replace_slice(base, bc + 79, "99999999"))) == .Err(Error.BatchControlMismatch) // odfi mismatch
+    assert (try parse_file(replace_slice(base, bc + 87, "0000002"))) == .Err(Error.BatchControlMismatch) // batch num
+
+    // Corrupt every single checked field of Type 9 File Control
+    assert (try parse_file(replace_slice(base, fc + 1, "000002"))) == .Err(Error.FileControlMismatch) // batch count
+    assert (try parse_file(replace_slice(base, fc + 7, "000002"))) == .Err(Error.FileControlMismatch) // block count
+    assert (try parse_file(replace_slice(base, fc + 13, "00000003"))) == .Err(Error.FileControlMismatch) // ea count
+    assert (try parse_file(replace_slice(base, fc + 21, "0000000001"))) == .Err(Error.FileControlMismatch) // entry hash
+    assert (try parse_file(replace_slice(base, fc + 31, "000000000501"))) == .Err(Error.FileControlMismatch) // debit
+    assert (try parse_file(replace_slice(base, fc + 43, "000000001001"))) == .Err(Error.FileControlMismatch) // credit
+    assert (try parse_file(replace_byte(base, fc + 55, 'X'))) == .Err(Error.InvalidField) // reserved start
+    assert (try parse_file(replace_byte(base, fc + 93, 'X'))) == .Err(Error.InvalidField) // reserved end
+
+    // Record ordering & unknown record types
+    // 1. First record not Type 1
+    assert (try parse_file(replace_byte(base, 0, '5'))) == .Err(Error.UnexpectedRecordOrder)
+    // 2. Duplicate Type 1 inside file
+    assert (try parse_file(replace_byte(base, 95, '1'))) == .Err(Error.UnexpectedRecordOrder)
+    // 3. Unknown record type '4'
+    assert (try parse_file(replace_byte(base, 95, '4'))) == .Err(Error.InvalidRecordType)
+    // 4. Nested Type 5 inside open batch
+    let nested_bh: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len())
+    nested_bh.push_str(base[0..(2 * 95)]) // FH + BH
+    nested_bh.push_str(base[95..(2 * 95)]) // Second BH!
+    assert (try parse_file(nested_bh.to_str() ?? "")) == .Err(Error.UnexpectedRecordOrder)
+    // 5. Type 6 outside batch (immediately after FH)
+    let orphan_e: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len())
+    orphan_e.push_str(base[0..95])
+    orphan_e.push_str(base[(2 * 95)..(3 * 95)])
+    assert (try parse_file(orphan_e.to_str() ?? "")) == .Err(Error.UnexpectedRecordOrder)
+    // 6. Type 8 outside batch (immediately after FH)
+    let orphan_bc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len())
+    orphan_bc.push_str(base[0..95])
+    orphan_bc.push_str(base[(4 * 95)..(5 * 95)])
+    assert (try parse_file(orphan_bc.to_str() ?? "")) == .Err(Error.UnexpectedRecordOrder)
+    // 7. Type 9 inside unclosed batch
+    let fc_in_batch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len())
+    fc_in_batch.push_str(base[0..(4 * 95)]) // FH + BH + E1 + E2 (no BC!)
+    fc_in_batch.push_str(base[(5 * 95)..base.len()])
+    assert (try parse_file(fc_in_batch.to_str() ?? "")) == .Err(Error.UnexpectedRecordOrder)
+    // 8. Missing Type 9 (truncated after BC)
+    assert (try parse_file(base[0..(5 * 95)].clone())) == .Err(Error.MissingFileControl)
+}
+
+// =============================================================================
+// 10. Field Validation, Dates/Times, Printable ASCII, Zero Silent Truncation
+// =============================================================================
+
+test "strict field validation enforces lengths, dates, times, and printable ASCII with zero silent truncation" {
+    let base: str = encode_file(NachaFile {
+        header: sample_header(),
+        batches: [
+            Batch {
+                header: sample_batch_header(ServiceClass.Mixed, 1),
+                entries: [sample_entry(TransactionCode.CheckingCredit, "021000021", 100, 1)],
+                message_auth_code: "",
+            },
+        ],
+    })?
+
+    // File Header wire corruptions
+    assert (try parse_file(replace_slice(base, 1, "02"))) == .Err(Error.InvalidField) // priority code != 01
+    assert (try parse_file(replace_byte(base, 1, '1'))) == .Err(Error.InvalidField)
+    assert (try parse_file(replace_byte(base, 3, '0'))) == .Err(Error.InvalidAbaRouting) // imm dest missing leading space
+    assert (try parse_file(replace_byte(base, 13, 'A'))) == .Err(Error.InvalidField) // imm origin non-digit
+    assert (try parse_file(replace_slice(base, 13, " 12345678A"))) == .Err(Error.InvalidField) // imm origin space + non-digit
+    assert (try parse_file(replace_slice(base, 23, "260015"))) == .Err(Error.InvalidDate) // month 00
+    assert (try parse_file(replace_slice(base, 23, "261315"))) == .Err(Error.InvalidDate) // month 13
+    assert (try parse_file(replace_slice(base, 23, "261200"))) == .Err(Error.InvalidDate) // day 00
+    assert (try parse_file(replace_slice(base, 23, "261232"))) == .Err(Error.InvalidDate) // day 32
+    assert (try parse_file(replace_slice(base, 23, "26123A"))) == .Err(Error.InvalidDate) // non-digit date
+    assert (try parse_file(replace_slice(base, 29, "2400"))) == .Err(Error.InvalidTime) // hour 24
+    assert (try parse_file(replace_slice(base, 29, "2360"))) == .Err(Error.InvalidTime) // minute 60
+    assert (try parse_file(replace_slice(base, 29, "123A"))) == .Err(Error.InvalidTime) // non-digit time
+    assert (try parse_file(replace_byte(base, 33, '@'))) == .Err(Error.InvalidField) // file_id_modifier below 'A'
+    assert (try parse_file(replace_byte(base, 33, '['))) == .Err(Error.InvalidField) // file_id_modifier above 'Z'
+    assert (try parse_file(replace_byte(base, 33, '/'))) == .Err(Error.InvalidField) // file_id_modifier below '0'
+    assert (try parse_file(replace_byte(base, 33, ':'))) == .Err(Error.InvalidField) // file_id_modifier above '9'
+    assert (try parse_file(replace_byte(base, 34, '1'))) == .Err(Error.InvalidField) // record size != 094
+    assert (try parse_file(replace_byte(base, 35, '8'))) == .Err(Error.InvalidField)
+    assert (try parse_file(replace_byte(base, 36, '5'))) == .Err(Error.InvalidField)
+    assert (try parse_file(replace_byte(base, 37, '2'))) == .Err(Error.InvalidField) // blocking factor != 10
+    assert (try parse_file(replace_byte(base, 38, '1'))) == .Err(Error.InvalidField)
+    assert (try parse_file(replace_byte(base, 39, '2'))) == .Err(Error.InvalidField) // format code != 1
+    assert (try parse_file(replace_byte(base, 40, 0x1Fu8))) == .Err(Error.InvalidCharacter) // control char
+    assert (try parse_file(replace_byte(base, 40, 0x7Fu8))) == .Err(Error.InvalidCharacter) // DEL char
+
+    // Valid File Header boundary values (Jan 01, Dec 31, 0000, 2359, modifier '0', printable ASCII upper bound '~' = 0x7E)
+    let boundary_fh: FileHeader = FileHeader {
+        immediate_destination: " 021000021",
+        immediate_origin: "1234567890",
+        file_creation_date: "260101",
+        file_creation_time: "0000",
+        file_id_modifier: "0",
+        immediate_destination_name: "12345678901234567890123", // exact 23
+        immediate_origin_name: "12345678901234567890123",      // exact 23
+        reference_code: "~REF~78~",                            // exact 8 with 0x7E '~'
+    }
+    let bw: str = encode_file(NachaFile { header: boundary_fh.clone(), batches: [] })?
+    assert parse_file(bw)?.file.header == boundary_fh
+
+    // Batch Header wire corruptions (line 1)
+    let bh: u64 = 95
+    assert (try parse_file(replace_slice(base, bh + 4, "                "))) == .Err(Error.InvalidField) // blank company_name
+    assert (try parse_file(replace_slice(base, bh + 40, "          "))) == .Err(Error.InvalidField) // blank company_id
+    assert (try parse_file(replace_slice(base, bh + 53, "          "))) == .Err(Error.InvalidField) // blank entry desc
+    assert (try parse_file(replace_slice(base, bh + 75, "000"))) == .Err(Error.InvalidDate) // settlement 000
+    assert (try parse_file(replace_slice(base, bh + 75, "367"))) == .Err(Error.InvalidDate) // settlement 367
+    assert (try parse_file(replace_slice(base, bh + 75, "12A"))) == .Err(Error.InvalidDate) // settlement non-digit
+    assert (try parse_file(replace_byte(base, bh + 78, '3'))) == .Err(Error.InvalidField) // originator status '3'
+    assert (try parse_file(replace_byte(base, bh + 79, 'X'))) == .Err(Error.InvalidField) // odfi non-digit
+    assert (try parse_file(replace_slice(base, bh + 87, "0000000"))) == .Err(Error.InvalidField) // batch number 0
+
+    // Entry Detail wire corruptions (line 2)
+    let e: u64 = 2 * 95
+    assert (try parse_file(replace_byte(base, e + 11, '2'))) == .Err(Error.InvalidAbaRouting) // bad check digit
+    assert (try parse_file(replace_slice(base, e + 12, "                 "))) == .Err(Error.InvalidField) // blank account
+    assert (try parse_file(replace_byte(base, e + 29, 'A'))) == .Err(Error.InvalidField) // non-digit amount
+    assert (try parse_file(replace_byte(base, e + 78, '2'))) == .Err(Error.InvalidField) // addenda indicator '2'
+    assert (try parse_file(replace_byte(base, e + 79, 'Z'))) == .Err(Error.InvalidField) // trace non-digit
+
+    // Zero silent truncation & encode-side rejections
+    let bad_fh_dest_len: FileHeader = FileHeader {
+        immediate_destination: " 02100002", // len 9
+        immediate_origin: "1234567890",
+        file_creation_date: "261229",
+        file_creation_time: "0930",
+        file_id_modifier: "A",
+        immediate_destination_name: "A",
+        immediate_origin_name: "B",
+        reference_code: "C",
+    }
+    assert (try encode_file(NachaFile { header: bad_fh_dest_len, batches: [] })) == .Err(Error.InvalidAbaRouting)
+
+    let bad_fh_orig_len: FileHeader = FileHeader {
+        immediate_destination: " 021000021",
+        immediate_origin: "123456789", // len 9
+        file_creation_date: "261229",
+        file_creation_time: "0930",
+        file_id_modifier: "A",
+        immediate_destination_name: "A",
+        immediate_origin_name: "B",
+        reference_code: "C",
+    }
+    assert (try encode_file(NachaFile { header: bad_fh_orig_len, batches: [] })) == .Err(Error.InvalidField)
+
+    let bad_fh_mod_len: FileHeader = FileHeader {
+        immediate_destination: " 021000021",
+        immediate_origin: "1234567890",
+        file_creation_date: "261229",
+        file_creation_time: "0930",
+        file_id_modifier: "AA",
+        immediate_destination_name: "A",
+        immediate_origin_name: "B",
+        reference_code: "C",
+    }
+    assert (try encode_file(NachaFile { header: bad_fh_mod_len, batches: [] })) == .Err(Error.InvalidField)
+
+    let bad_fh_date_len: FileHeader = FileHeader {
+        immediate_destination: " 021000021",
+        immediate_origin: "1234567890",
+        file_creation_date: "26122",
+        file_creation_time: "0930",
+        file_id_modifier: "A",
+        immediate_destination_name: "A",
+        immediate_origin_name: "B",
+        reference_code: "C",
+    }
+    assert (try encode_file(NachaFile { header: bad_fh_date_len, batches: [] })) == .Err(Error.InvalidDate)
+
+    let bad_fh_time_len: FileHeader = FileHeader {
+        immediate_destination: " 021000021",
+        immediate_origin: "1234567890",
+        file_creation_date: "261229",
+        file_creation_time: "093",
+        file_id_modifier: "A",
+        immediate_destination_name: "A",
+        immediate_origin_name: "B",
+        reference_code: "C",
+    }
+    assert (try encode_file(NachaFile { header: bad_fh_time_len, batches: [] })) == .Err(Error.InvalidTime)
+
+    let long_dest_name: FileHeader = FileHeader {
+        immediate_destination: " 021000021",
+        immediate_origin: "1234567890",
+        file_creation_date: "261229",
+        file_creation_time: "0930",
+        file_id_modifier: "A",
+        immediate_destination_name: "123456789012345678901234", // 24 > 23
+        immediate_origin_name: "B",
+        reference_code: "C",
+    }
+    assert (try encode_file(NachaFile { header: long_dest_name, batches: [] })) == .Err(Error.FieldTooLong)
+
+    // Batch header encode boundaries
+    let bh_long_name: BatchHeader = BatchHeader {
+        service_class: ServiceClass.Mixed,
+        company_name: "12345678901234567", // 17 > 16
+        company_discretionary_data: "",
+        company_id: "1234567890",
+        sec_code: SecCode.Ppd,
+        company_entry_description: "PAYROLL",
+        company_descriptive_date: "",
+        effective_entry_date: "261230",
+        settlement_date: "",
+        originator_status_code: "0",
+        odfi_id: "02100002",
+        batch_number: 1,
+    }
+    assert (try compute_batch_control(Batch { header: bh_long_name, entries: [], message_auth_code: "" })) == .Err(Error.FieldTooLong)
+
+    let bh_bad_settle: BatchHeader = BatchHeader {
+        service_class: ServiceClass.Mixed,
+        company_name: "ACME",
+        company_discretionary_data: "",
+        company_id: "1234567890",
+        sec_code: SecCode.Ppd,
+        company_entry_description: "PAYROLL",
+        company_descriptive_date: "",
+        effective_entry_date: "261230",
+        settlement_date: "12", // len 2 != 3
+        originator_status_code: "0",
+        odfi_id: "02100002",
+        batch_number: 1,
+    }
+    assert (try compute_batch_control(Batch { header: bh_bad_settle, entries: [], message_auth_code: "" })) == .Err(Error.InvalidDate)
+
+    let bh_bad_status: BatchHeader = BatchHeader {
+        service_class: ServiceClass.Mixed,
+        company_name: "ACME",
+        company_discretionary_data: "",
+        company_id: "1234567890",
+        sec_code: SecCode.Ppd,
+        company_entry_description: "PAYROLL",
+        company_descriptive_date: "",
+        effective_entry_date: "261230",
+        settlement_date: "001",
+        originator_status_code: "10",
+        odfi_id: "02100002",
+        batch_number: 1,
+    }
+    assert (try compute_batch_control(Batch { header: bh_bad_status, entries: [], message_auth_code: "" })) == .Err(Error.InvalidField)
+
+    let bh_bad_odfi: BatchHeader = BatchHeader {
+        service_class: ServiceClass.Mixed,
+        company_name: "ACME",
+        company_discretionary_data: "",
+        company_id: "1234567890",
+        sec_code: SecCode.Ppd,
+        company_entry_description: "PAYROLL",
+        company_descriptive_date: "",
+        effective_entry_date: "261230",
+        settlement_date: "366",
+        originator_status_code: "0",
+        odfi_id: "0210000", // len 7
+        batch_number: 1,
+    }
+    assert (try compute_batch_control(Batch { header: bh_bad_odfi, entries: [], message_auth_code: "" })) == .Err(Error.InvalidField)
+
+    let bh_zero_bn: BatchHeader = sample_batch_header(ServiceClass.Mixed, 0)
+    assert (try compute_batch_control(Batch { header: bh_zero_bn, entries: [], message_auth_code: "" })) == .Err(Error.InvalidField)
+    let bh_over_bn: BatchHeader = sample_batch_header(ServiceClass.Mixed, MAX_BATCH_NUMBER + 1)
+    assert (try compute_batch_control(Batch { header: bh_over_bn, entries: [], message_auth_code: "" })) == .Err(Error.InvalidField)
+    let bh_max_bn: BatchHeader = sample_batch_header(ServiceClass.Mixed, MAX_BATCH_NUMBER)
+    assert compute_batch_control(Batch { header: bh_max_bn, entries: [], message_auth_code: "" })?.batch_number == MAX_BATCH_NUMBER
+
+    // Entry Detail encode rejections: invalid ABA, empty account, overlong account, bad trace length, overlong addenda info
+    assert (try compute_batch_control(Batch {
+        header: sample_batch_header(ServiceClass.Mixed, 1),
+        entries: [sample_entry(TransactionCode.CheckingCredit, "021000022", 100, 1)],
+        message_auth_code: "",
+    })) == .Err(Error.InvalidAbaRouting)
+
+    let e_empty_acct: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingCredit,
+        rdfi_routing: "021000021",
+        dfi_account_number: "",
+        amount_cents: 100,
+        individual_id: "",
+        individual_name: "",
+        discretionary_data: "",
+        trace_number: make_trace("02100002", 1),
+        addenda: [],
+    }
+    assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [e_empty_acct], message_auth_code: "" })) == .Err(Error.InvalidField)
+
+    let e_long_acct: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingCredit,
+        rdfi_routing: "021000021",
+        dfi_account_number: "123456789012345678", // 18 > 17
+        amount_cents: 100,
+        individual_id: "",
+        individual_name: "",
+        discretionary_data: "",
+        trace_number: make_trace("02100002", 1),
+        addenda: [],
+    }
+    assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [e_long_acct], message_auth_code: "" })) == .Err(Error.FieldTooLong)
+
+    let e_bad_trace: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingCredit,
+        rdfi_routing: "021000021",
+        dfi_account_number: "12345",
+        amount_cents: 100,
+        individual_id: "",
+        individual_name: "",
+        discretionary_data: "",
+        trace_number: "02100002000001", // len 14
+        addenda: [],
+    }
+    assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [e_bad_trace], message_auth_code: "" })) == .Err(Error.InvalidField)
+
+    // 81-char addenda info fails FieldTooLong
+    let info81: str = "123456789012345678901234567890123456789012345678901234567890123456789012345678901"
+    let e_long_add: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingCredit,
+        rdfi_routing: "021000021",
+        dfi_account_number: "12345",
+        amount_cents: 100,
+        individual_id: "",
+        individual_name: "",
+        discretionary_data: "",
+        trace_number: make_trace("02100002", 1),
+        addenda: [AddendaRecord { addenda_type: AddendaTypeCode.PaymentRelated, payment_related_info: info81, addenda_sequence_number: 1, entry_detail_sequence_number: 1 }],
+    }
+    assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [e_long_add], message_auth_code: "" })) == .Err(Error.FieldTooLong)
+}
+
+// =============================================================================
+// 11. Seeded Property & Differential Fuzz Test
+// =============================================================================
+
+priv fn random_aba(mut t: std.Tape) -> (str, u64) {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9)
+    let prefix_val: u64 = 0
+    for _ in 0..8 {
+        let d: u64 = t.pick(10)
+        buf.push_byte('0' + d.to_u8())
+        prefix_val = prefix_val * 10 + d
+    }
+    let p8: str = buf.to_str() ?? "02100002"
+    let chk: u8 = match try compute_aba_check_digit(p8) {
+        .Ok(c) => c
+        .Err(_) => 0u8
+    }
+    buf.push_byte('0' + chk)
+    (buf.to_str() ?? "021000021", prefix_val)
+}
+
+priv fn random_ascii_word(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
+    let span: u64 = max_len - min_len + 1
+    let n: u64 = min_len + t.pick(span)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        // Uppercase A-Z and digits 0-9 (no trailing spaces so exact roundtrip holds)
+        let k: u64 = t.pick(36)
+        if k < 26 {
+            buf.push_byte('A' + k.to_u8())
+        } else {
+            buf.push_byte('0' + (k - 26).to_u8())
+        }
+    }
+    buf.to_str() ?? "X"
+}
+
+test "seeded fuzz: roundtrip, differential control oracle, byte mutation, and raw parser never trap" (seed: u64, mut t: std.Tape) {
+    let secs: [SecCode; 10] = [
+        SecCode.Ppd, SecCode.Ccd, SecCode.Web, SecCode.Ctx, SecCode.Iat,
+        SecCode.Tel, SecCode.Arc, SecCode.Pop, SecCode.Rck, SecCode.Cor,
+    ]
+    let credit_tcs: [TransactionCode; 4] = [
+        TransactionCode.CheckingCredit,
+        TransactionCode.SavingsCredit,
+        TransactionCode.CheckingCreditPrenote,
+        TransactionCode.SavingsCreditZeroDollar,
+    ]
+    let debit_tcs: [TransactionCode; 4] = [
+        TransactionCode.CheckingDebit,
+        TransactionCode.SavingsDebit,
+        TransactionCode.CheckingDebitPrenote,
+        TransactionCode.SavingsDebitZeroDollar,
+    ]
+
+    for _ in 0..12 {
+        let (dest_aba, _) = random_aba(mut t)
+        let dest_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10)
+        dest_buf.push_byte(' ')
+        dest_buf.push_str(dest_aba)
+        let imm_dest: str = dest_buf.to_str() ?? " 021000021"
+
+        let hdr: FileHeader = FileHeader {
+            immediate_destination: imm_dest,
+            immediate_origin: "1234567890",
+            file_creation_date: "261229",
+            file_creation_time: if t.pick(2) == 0 { "" } else { "1430" },
+            file_id_modifier: if t.pick(2) == 0 { "A" } else { "7" },
+            immediate_destination_name: random_ascii_word(mut t, 0, 23),
+            immediate_origin_name: random_ascii_word(mut t, 0, 23),
+            reference_code: random_ascii_word(mut t, 0, 8),
+        }
+
+        let num_batches: u64 = t.pick(4)
+        let batches: Vec<Batch> = []
+        let oracle_file_ea: u64 = 0
+        let oracle_file_hash: u64 = 0
+        let oracle_file_debit: u64 = 0
+        let oracle_file_credit: u64 = 0
+        let oracle_non_pad: u64 = 2
+
+        for bi in 0..num_batches {
+            let sc_pick: u64 = t.pick(3)
+            let sc: ServiceClass = if sc_pick == 0 {
+                ServiceClass.Mixed
+            } else if sc_pick == 1 {
+                ServiceClass.CreditsOnly
+            } else {
+                ServiceClass.DebitsOnly
+            }
+            let num_entries: u64 = t.pick(6)
+            let entries: Vec<EntryDetail> = []
+            let oracle_b_ea: u64 = 0
+            let oracle_b_hash: u64 = 0
+            let oracle_b_debit: u64 = 0
+            let oracle_b_credit: u64 = 0
+
+            for ei in 0..num_entries {
+                let is_cr: bool = match sc {
+                    .CreditsOnly => true
+                    .DebitsOnly => false
+                    .Mixed => t.pick(2) == 0
+                }
+                let tc: TransactionCode = if is_cr {
+                    credit_tcs[t.pick(4)]
+                } else {
+                    debit_tcs[t.pick(4)]
+                }
+                let amt: u64 = if tc.requires_zero_amount() { 0 } else { t.pick(500_000) }
+                let (aba, rdfi_num) = random_aba(mut t)
+                let seq: u64 = ei + 1
+                let addenda: Vec<AddendaRecord> = []
+                let num_add: u64 = t.pick(3)
+                for ai in 0..num_add {
+                    addenda.push(AddendaRecord {
+                        addenda_type: AddendaTypeCode.PaymentRelated,
+                        payment_related_info: random_ascii_word(mut t, 0, 40),
+                        addenda_sequence_number: ai + 1,
+                        entry_detail_sequence_number: seq,
+                    })
+                }
+                entries.push(EntryDetail {
+                    transaction_code: tc,
+                    rdfi_routing: aba,
+                    dfi_account_number: random_ascii_word(mut t, 1, 17),
+                    amount_cents: amt,
+                    individual_id: random_ascii_word(mut t, 0, 15),
+                    individual_name: random_ascii_word(mut t, 0, 22),
+                    discretionary_data: random_ascii_word(mut t, 0, 2),
+                    trace_number: make_trace("02100002", seq),
+                    addenda,
+                })
+                oracle_b_ea += 1 + num_add
+                oracle_b_hash = (oracle_b_hash + rdfi_num) % ENTRY_HASH_MOD
+                if is_cr {
+                    oracle_b_credit += amt
+                } else {
+                    oracle_b_debit += amt
+                }
+            }
+
+            batches.push(Batch {
+                header: BatchHeader {
+                    service_class: sc,
+                    company_name: random_ascii_word(mut t, 1, 16),
+                    company_discretionary_data: random_ascii_word(mut t, 0, 20),
+                    company_id: random_ascii_word(mut t, 1, 10),
+                    sec_code: secs[t.pick(10)],
+                    company_entry_description: random_ascii_word(mut t, 1, 10),
+                    company_descriptive_date: random_ascii_word(mut t, 0, 6),
+                    effective_entry_date: "261230",
+                    settlement_date: if t.pick(2) == 0 { "" } else { "365" },
+                    originator_status_code: "1",
+                    odfi_id: "02100002",
+                    batch_number: bi + 1,
+                },
+                entries,
+                message_auth_code: random_ascii_word(mut t, 0, 19),
+            })
+
+            oracle_file_ea += oracle_b_ea
+            oracle_file_hash = (oracle_file_hash + oracle_b_hash) % ENTRY_HASH_MOD
+            oracle_file_debit += oracle_b_debit
+            oracle_file_credit += oracle_b_credit
+            oracle_non_pad += 2 + oracle_b_ea
+        }
+
+        let file: NachaFile = NachaFile { header: hdr, batches }
+        let wire: str = encode_file(file)?
+        let parsed: ParsedFile = parse_file(wire)?
+        assert parsed.file == file
+        assert parsed.file_control.batch_count == num_batches
+        assert parsed.file_control.block_count == (oracle_non_pad + 9) / 10
+        assert parsed.file_control.entry_addenda_count == oracle_file_ea
+        assert parsed.file_control.entry_hash == oracle_file_hash
+        assert parsed.file_control.total_debit_cents == oracle_file_debit
+        assert parsed.file_control.total_credit_cents == oracle_file_credit
+
+        // Mutate a random byte in the wire bytes -> must never trap!
+        let mut_idx: u64 = t.pick(wire.len())
+        let mut_byte: u8 = t.pick(128).to_u8()
+        let mutated: str = replace_byte(wire, mut_idx, mut_byte)
+        let _ = try parse_file(mutated)
+
+        // Feed arbitrary random bytes into parse_file_bytes -> must never trap!
+        let rlen: u64 = t.pick(220)
+        let rbytes: Vec<u8> = []
+        for _ in 0..rlen {
+            rbytes.push(t.pick(256).to_u8())
+        }
+        let _ = try parse_file_bytes(rbytes, ParseOptions.strict())
+    }
+    assert seed < std.u64.MAX
+}

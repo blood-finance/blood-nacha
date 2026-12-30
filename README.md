@@ -1,10 +1,10 @@
 # `blood-nacha`
 
+**A zero-capability (`caps: []`), zero-float US ACH NACHA fixed-width 94-byte record parser, builder, and validator written in [Blood](https://github.com/anomalyco/blood).**
+
 > **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Implements a strict **US ACH NACHA fixed-width 94-byte** record parser, builder, and validator covering Record Types `1`, `5`, `6`, `7`, `8`, and `9` plus blocking-factor `10` padding. Not audited for production ACH clearing or settlement; do not transmit production files without independent review and ODFI certification testing.
 
-**`blood-nacha`** is a zero-capability (`caps: []`), zero-float US ACH NACHA fixed-width 94-byte record parser, builder, and validator written in [Blood](https://github.com/anomalyco/blood).
-
-The package declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and represents all monetary amounts and control totals in **exact integer cents (`u64`)**.
+Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and represents all monetary amounts and control totals in **exact integer cents (`u64`)**.
 
 ## Verification & Performance Scorecard
 
@@ -104,6 +104,8 @@ pub fn roundtrip_payroll() -> blood_nacha.FileControl fails { blood_nacha.Error 
     parsed.file_control
 }
 ```
+
+> Star `blood-nacha` to keep these 94-byte ACH record, addenda linkage, and ABA checksum tests handy.
 
 ## Verification & Benchmarks
 

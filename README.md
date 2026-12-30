@@ -1,10 +1,31 @@
-# `blood-nacha`
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img src="assets/banner-dark.svg" alt="blood-nacha — Strict 94-byte US ACH NACHA fixed-width codec (Records 1/5/6/7/8/9 & ABA)" width="100%" />
+  </picture>
+</div>
 
-**A zero-capability (`caps: []`), zero-float US ACH NACHA fixed-width 94-byte record parser, builder, and validator written in [Blood](https://github.com/anomalyco/blood).**
+<p align="center">
+  <strong>Strict 94-byte US ACH NACHA fixed-width codec (Records 1/5/6/7/8/9 &amp; ABA).</strong>
+</p>
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Implements a strict **US ACH NACHA fixed-width 94-byte** record parser, builder, and validator covering Record Types `1`, `5`, `6`, `7`, `8`, and `9` plus blocking-factor `10` padding. Not audited for production ACH clearing or settlement; do not transmit production files without independent review and ODFI certification testing.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <img src="https://img.shields.io/badge/caps-none%20%5B%5D-dc2626?style=flat-square" alt="caps: []" />
+  <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-100.00%25-238636?style=flat-square" alt="Mutation kill rate 100.00%" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+</p>
 
-Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and represents all monetary amounts and control totals in **exact integer cents (`u64`)**.
+<p align="center">
+  <a href="#verification--performance-scorecard">Scorecard</a> ·
+  <a href="#install">Quickstart</a> ·
+  <a href="#quick-example">Demo</a> ·
+  <a href="https://github.com/blood-finance">Blood Finance Org</a>
+</p>
+
+> [!WARNING]
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Verification & Performance Scorecard
 

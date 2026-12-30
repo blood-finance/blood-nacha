@@ -2,13 +2,13 @@
 
 **A zero-capability (`caps: []`), zero-float US ACH NACHA fixed-width 94-byte record parser, builder, and validator written in [Blood](https://github.com/anomalyco/blood).**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Implements a strict **US ACH NACHA fixed-width 94-byte** record parser, builder, and validator covering Record Types `1`, `5`, `6`, `7`, `8`, and `9` plus blocking-factor `10` padding. Not audited for production ACH clearing or settlement; do not transmit production files without independent review and ODFI certification testing.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Implements a strict **US ACH NACHA fixed-width 94-byte** record parser, builder, and validator covering Record Types `1`, `5`, `6`, `7`, `8`, and `9` plus blocking-factor `10` padding. Not audited for production ACH clearing or settlement; do not transmit production files without independent review and ODFI certification testing.
 
 Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and represents all monetary amounts and control totals in **exact integer cents (`u64`)**.
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero floats · exact integer cents (`u64`) |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · **12/12** VM & `-O3` native · `--guard=underflow` · `--asan` |

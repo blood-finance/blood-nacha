@@ -55,6 +55,7 @@ pub enum Error {
     InvalidTime
     InvalidServiceClass
     InvalidSecCode
+    UnsupportedSecCode
     InvalidTransactionCode
     InvalidAddendaType
     ServiceClassViolation
@@ -112,9 +113,9 @@ pub enum SecCode {
     Ccd
     /// Internet-Initiated/Mobile Entry.
     Web
-    /// Corporate Trade Exchange.
+    /// Corporate Trade Exchange (unsupported in `v0.1.0`; distinct Type `6` layout reserved for `v0.2`).
     Ctx
-    /// International ACH Transaction.
+    /// International ACH Transaction (unsupported in `v0.1.0`; distinct Batch/Entry/Addenda layout reserved for `v0.2`).
     Iat
     /// Telephone-Initiated Entry.
     Tel
@@ -144,7 +145,8 @@ pub fn SecCode.code(sec: SecCode) -> str {
     }
 }
 
-/// Parses a 3-character NACHA SEC code.
+/// Parses a supported 3-character NACHA SEC code (`PPD`, `CCD`, `WEB`, `TEL`, `ARC`, `POP`, `RCK`, `COR`).
+/// Rejects `CTX` and `IAT` with `Error.UnsupportedSecCode` (distinct wire layouts reserved for `v0.2`).
 pub fn SecCode.parse(s: str) -> SecCode fails { Error } {
     if s == "PPD" {
         SecCode.Ppd
@@ -152,10 +154,8 @@ pub fn SecCode.parse(s: str) -> SecCode fails { Error } {
         SecCode.Ccd
     } else if s == "WEB" {
         SecCode.Web
-    } else if s == "CTX" {
-        SecCode.Ctx
-    } else if s == "IAT" {
-        SecCode.Iat
+    } else if s == "CTX" || s == "IAT" {
+        fail Error.UnsupportedSecCode
     } else if s == "TEL" {
         SecCode.Tel
     } else if s == "ARC" {
@@ -174,24 +174,32 @@ pub fn SecCode.parse(s: str) -> SecCode fails { Error } {
 /// NACHA Entry Detail Transaction Code (positions `2..3` in Type `6`).
 @derive(Copy, Eq, Hash, Show)
 pub enum TransactionCode {
+    /// `21` — Checking Credit Return or Notification of Change (NOC).
+    CheckingCreditReturnOrNoc
     /// `22` — Automated Deposit (Checking Credit).
     CheckingCredit
     /// `23` — Prenotification of Checking Credit (zero dollar).
     CheckingCreditPrenote
     /// `24` — Zero-dollar Checking Credit with remittance/addenda.
     CheckingCreditZeroDollar
+    /// `26` — Checking Debit Return or Notification of Change (NOC).
+    CheckingDebitReturnOrNoc
     /// `27` — Automated Payment (Checking Debit).
     CheckingDebit
     /// `28` — Prenotification of Checking Debit (zero dollar).
     CheckingDebitPrenote
     /// `29` — Zero-dollar Checking Debit with remittance/addenda.
     CheckingDebitZeroDollar
+    /// `31` — Savings Credit Return or Notification of Change (NOC).
+    SavingsCreditReturnOrNoc
     /// `32` — Automated Deposit (Savings Credit).
     SavingsCredit
     /// `33` — Prenotification of Savings Credit (zero dollar).
     SavingsCreditPrenote
     /// `34` — Zero-dollar Savings Credit with remittance/addenda.
     SavingsCreditZeroDollar
+    /// `36` — Savings Debit Return or Notification of Change (NOC).
+    SavingsDebitReturnOrNoc
     /// `37` — Automated Payment (Savings Debit).
     SavingsDebit
     /// `38` — Prenotification of Savings Debit (zero dollar).
@@ -203,15 +211,19 @@ pub enum TransactionCode {
 /// Returns the 2-character NACHA wire Transaction Code.
 pub fn TransactionCode.code(tc: TransactionCode) -> str {
     match tc {
+        .CheckingCreditReturnOrNoc => "21"
         .CheckingCredit => "22"
         .CheckingCreditPrenote => "23"
         .CheckingCreditZeroDollar => "24"
+        .CheckingDebitReturnOrNoc => "26"
         .CheckingDebit => "27"
         .CheckingDebitPrenote => "28"
         .CheckingDebitZeroDollar => "29"
+        .SavingsCreditReturnOrNoc => "31"
         .SavingsCredit => "32"
         .SavingsCreditPrenote => "33"
         .SavingsCreditZeroDollar => "34"
+        .SavingsDebitReturnOrNoc => "36"
         .SavingsDebit => "37"
         .SavingsDebitPrenote => "38"
         .SavingsDebitZeroDollar => "39"
@@ -220,24 +232,32 @@ pub fn TransactionCode.code(tc: TransactionCode) -> str {
 
 /// Parses a 2-character NACHA Transaction Code.
 pub fn TransactionCode.parse(s: str) -> TransactionCode fails { Error } {
-    if s == "22" {
+    if s == "21" {
+        TransactionCode.CheckingCreditReturnOrNoc
+    } else if s == "22" {
         TransactionCode.CheckingCredit
     } else if s == "23" {
         TransactionCode.CheckingCreditPrenote
     } else if s == "24" {
         TransactionCode.CheckingCreditZeroDollar
+    } else if s == "26" {
+        TransactionCode.CheckingDebitReturnOrNoc
     } else if s == "27" {
         TransactionCode.CheckingDebit
     } else if s == "28" {
         TransactionCode.CheckingDebitPrenote
     } else if s == "29" {
         TransactionCode.CheckingDebitZeroDollar
+    } else if s == "31" {
+        TransactionCode.SavingsCreditReturnOrNoc
     } else if s == "32" {
         TransactionCode.SavingsCredit
     } else if s == "33" {
         TransactionCode.SavingsCreditPrenote
     } else if s == "34" {
         TransactionCode.SavingsCreditZeroDollar
+    } else if s == "36" {
+        TransactionCode.SavingsDebitReturnOrNoc
     } else if s == "37" {
         TransactionCode.SavingsDebit
     } else if s == "38" {
@@ -249,20 +269,29 @@ pub fn TransactionCode.parse(s: str) -> TransactionCode fails { Error } {
     }
 }
 
-/// Returns `true` if this transaction code represents a credit entry (`22`, `23`, `24`, `32`, `33`, `34`).
+/// Returns `true` if this transaction code represents a credit entry (`21`, `22`, `23`, `24`, `31`, `32`, `33`, `34`).
 pub fn TransactionCode.is_credit(tc: TransactionCode) -> bool {
     match tc {
-        .CheckingCredit | .CheckingCreditPrenote | .CheckingCreditZeroDollar | .SavingsCredit | .SavingsCreditPrenote | .SavingsCreditZeroDollar => true
+        .CheckingCreditReturnOrNoc
+        | .CheckingCredit
+        | .CheckingCreditPrenote
+        | .CheckingCreditZeroDollar
+        | .SavingsCreditReturnOrNoc
+        | .SavingsCredit
+        | .SavingsCreditPrenote
+        | .SavingsCreditZeroDollar => true
         _ => false
     }
 }
 
-/// Returns `true` if this transaction code represents a debit entry (`27`, `28`, `29`, `37`, `38`, `39`).
+/// Returns `true` if this transaction code represents a debit entry (`26`, `27`, `28`, `29`, `36`, `37`, `38`, `39`).
 pub fn TransactionCode.is_debit(tc: TransactionCode) -> bool {
     !tc.is_credit()
 }
 
 /// Returns `true` if this transaction code is a prenote or zero-dollar entry requiring `amount_cents == 0`.
+/// Return/NOC codes (`21`, `26`, `31`, `36`) return `false` because return entries carry the returned amount
+/// (while `COR` NOC entries carry `0` cents).
 pub fn TransactionCode.requires_zero_amount(tc: TransactionCode) -> bool {
     match tc {
         .CheckingCreditPrenote | .CheckingCreditZeroDollar | .CheckingDebitPrenote | .CheckingDebitZeroDollar | .SavingsCreditPrenote | .SavingsCreditZeroDollar | .SavingsDebitPrenote | .SavingsDebitZeroDollar => true
@@ -273,9 +302,9 @@ pub fn TransactionCode.requires_zero_amount(tc: TransactionCode) -> bool {
 /// NACHA Addenda Type Code (positions `2..3` in Type `7`).
 @derive(Copy, Eq, Hash, Show)
 pub enum AddendaTypeCode {
-    /// `05` — Payment-related information (PPD, CCD, WEB, CTX, TEL).
+    /// `05` — Payment-related information (`PPD`, `CCD`, `WEB`, `TEL`).
     PaymentRelated
-    /// `98` — Notification of Change (COR / NOC).
+    /// `98` — Notification of Change (`COR` / NOC).
     NotificationOfChange
     /// `99` — Return / Dishonored Return entry.
     Return
@@ -372,17 +401,45 @@ pub struct BatchHeader {
     pub batch_number: u64
 }
 
-/// Record Type `7` — NACHA Addenda Record.
+/// Record Type `7` payload for Addenda Type `05` (Payment-Related Information).
 @derive(Eq, Show)
-pub struct AddendaRecord {
-    /// Addenda Type Code (`05`, `98`, or `99`).
-    pub addenda_type: AddendaTypeCode
-    /// Up to 80-char payment-related, NOC, or return information (printable ASCII).
+pub struct PaymentAddenda {
+    /// Up to 80-char payment-related information (printable ASCII, positions `4..=83`).
     pub payment_related_info: str
-    /// 4-digit Addenda Sequence Number (`1..=9_999` consecutive for `05`, `0..=9_999` for `98`/`99`).
+    /// 4-digit Addenda Sequence Number (`1..=9_999`, consecutive per entry, positions `84..=87`).
     pub addenda_sequence_number: u64
-    /// 7-digit Entry Detail Sequence Number (must match last 7 digits of parent Entry Detail trace number).
+    /// 7-digit Entry Detail Sequence Number (must match last 7 digits of parent entry trace, positions `88..=94`).
     pub entry_detail_sequence_number: u64
+}
+
+/// Record Type `7` payload for Addenda Type `98` (NOC) and `99` (Return).
+@derive(Eq, Show)
+pub struct ReturnOrNocAddenda {
+    /// Up to 76-char NOC/Return information (printable ASCII, positions `4..=79`:
+    /// 3-char return/change code + 15-digit original trace + 6-char date/spaces + 8-digit original RDFI + 44-char addenda/corrected data).
+    pub addenda_info: str
+    /// Full 15-digit Trace Number (positions `80..=94`; must match parent Entry Detail `trace_number`).
+    pub trace_number: str
+}
+
+/// Record Type `7` — NACHA Addenda Record (`05` Payment-Related, `98` NOC, or `99` Return).
+@derive(Eq, Show)
+pub enum AddendaRecord {
+    /// Addenda Type `05` — Payment-Related Information.
+    PaymentRelated(PaymentAddenda)
+    /// Addenda Type `98` — Notification of Change (`COR` / NOC).
+    NotificationOfChange(ReturnOrNocAddenda)
+    /// Addenda Type `99` — Return / Dishonored Return.
+    Return(ReturnOrNocAddenda)
+}
+
+/// Returns the `AddendaTypeCode` (`05`, `98`, or `99`) for an `AddendaRecord`.
+pub fn AddendaRecord.addenda_type(a: AddendaRecord) -> AddendaTypeCode {
+    match a {
+        .PaymentRelated(_) => AddendaTypeCode.PaymentRelated
+        .NotificationOfChange(_) => AddendaTypeCode.NotificationOfChange
+        .Return(_) => AddendaTypeCode.Return
+    }
 }
 
 /// Record Type `6` — NACHA Entry Detail (plus attached Type `7` Addenda records).

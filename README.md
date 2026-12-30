@@ -11,18 +11,20 @@ The package declares **`caps: []`** in `package.blood`, uses **zero production `
 | Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero floats · exact integer cents (`u64`) |
-| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · **11/11** VM & `-O3` native · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**64** cases, **8** corpus, **1,387** edges observed) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (**287/287** viable killed, **0 survived**, **0 unviable**, **0 timeouts**) |
-| **Native `-O3` Speed** | `bench_encode_nacha_100_entries`: **5.61 µs/iter** (~17.8M entries/sec) · `bench_parse_nacha_100_entries`: **7.59 µs/iter** (~13.2M entries/sec) |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · **12/12** VM & `-O3` native · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**91** cases, **11** corpus, **1,511** edges observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (**305/305** viable killed, **0 survived**, **0 unviable**, **0 timeouts**) |
+| **Native `-O3` Speed** | `bench_encode_nacha_100_entries`: **5.67 µs/iter** (~17.6M entries/sec) · `bench_parse_nacha_100_entries`: **7.62 µs/iter** (~13.1M entries/sec) |
 
 ## Features (`v0.1.0`)
 
-- **Complete 94-byte NACHA record suite (`types.blood`, `codec.blood`):**
+- **Standard domestic 94-byte NACHA record suite (`types.blood`, `codec.blood`):**
   - **Record Type `1` (File Header):** Priority Code (`01`), Immediate Destination (leading space + 9-digit ABA routing with strict mod-10 default via `ParseOptions.strict()` or optional relaxed header check via `ParseOptions.relaxed_header_aba()`), Immediate Origin, `YYMMDD` creation date, optional `HHMM` creation time, File ID Modifier (`A`–`Z`/`0`–`9`), Record Size (`094`), Blocking Factor (`10`), Format Code (`1`), Destination/Origin Names, Reference Code.
-  - **Record Type `5` (Batch Header):** Service Class Code (`200` Mixed, `220` CreditsOnly, `225` DebitsOnly), Company Name, Discretionary Data, Company ID, SEC Code (`PPD`, `CCD`, `WEB`, `CTX`, `IAT`, `TEL`, `ARC`, `POP`, `RCK`, `COR`), Entry Description, Descriptive Date, Effective Entry Date (`YYMMDD`), optional Julian Settlement Date (`001`–`366`), Originator Status Code (`0`/`1`/`2`), 8-digit ODFI ID, Batch Number (`1..=9_999_999`).
-  - **Record Type `6` (Entry Detail):** Checking & savings credit/debit/prenote/zero-dollar transaction codes (`22`, `23`, `24`, `27`, `28`, `29`, `32`, `33`, `34`, `37`, `38`, `39`), strict 9-digit ABA mod-10 RDFI routing validation, DFI account number, exact `u64` integer cents (`0..=9_999_999_999`), individual ID/name, discretionary data, addenda indicator (`0`/`1`), 15-digit trace number.
-  - **Record Type `7` (Addenda):** Addenda Type Codes `05` (Payment Related, enforcing consecutive `0001..=9999` sequence numbers), `98` (Notification of Change / NOC), and `99` (Return), 80-char printable ASCII payload, 4-digit addenda sequence, and 7-digit entry detail sequence strictly matched against the parent entry's trace number.
+  - **Record Type `5` (Batch Header):** Service Class Code (`200` Mixed, `220` CreditsOnly, `225` DebitsOnly), Company Name, Discretionary Data, Company ID, domestic fixed-width Type `6` SEC Codes (`PPD`, `CCD`, `WEB`, `TEL`, `ARC`, `POP`, `RCK`, `COR`), Entry Description, Descriptive Date, Effective Entry Date (`YYMMDD`), optional Julian Settlement Date (`001`–`366`), Originator Status Code (`0`/`1`/`2`), 8-digit ODFI ID, Batch Number (`1..=9_999_999`). `IAT` and `CTX` (which require distinct Batch/Entry/Addenda wire layouts) are explicitly rejected with `Error.UnsupportedSecCode` on both parse and encode and reserved for `v0.2`.
+  - **Record Type `6` (Entry Detail):** Checking & savings credit/debit/prenote/zero-dollar/return-NOC transaction codes (`21`, `22`, `23`, `24`, `26`, `27`, `28`, `29`, `31`, `32`, `33`, `34`, `36`, `37`, `38`, `39`), strict 9-digit ABA mod-10 RDFI routing validation, DFI account number, exact `u64` integer cents (`0..=9_999_999_999`), individual ID/name, discretionary data, addenda indicator (`0`/`1`), 15-digit trace number.
+  - **Record Type `7` (Addenda):** Typed `AddendaRecord` layouts enforcing exact NACHA wire positions:
+    - `05` (`AddendaRecord.PaymentRelated(PaymentAddenda)`): 80-char printable ASCII `payment_related_info` (pos `4–83`), consecutive 4-digit `addenda_sequence_number` (`0001..=9999`, pos `84–87`), and 7-digit `entry_detail_sequence_number` (pos `88–94`) matched against the parent entry's last 7 trace digits.
+    - `98` (`AddendaRecord.NotificationOfChange(ReturnOrNocAddenda)`) & `99` (`AddendaRecord.Return(ReturnOrNocAddenda)`): 76-char printable ASCII `addenda_info` (pos `4–79`: reason/change code, original trace, date/spaces, original RDFI, addenda/corrected data) + full 15-digit `trace_number` (pos `80–94`) strictly matched against the parent entry's full 15-digit trace number on encode and parse.
   - **Record Type `8` (Batch Control) & Record Type `9` (File Control):** Exact verification and deterministic generation of service class match, entry/addenda counts, modulo-`10^10` Entry Hash, overflow-safe 12-digit total debit & credit cents (`<= 999_999_999_999`), company ID / ODFI ID / batch number match, batch count, and block count (`ceil(non_pad_records / 10)`).
 - **Strict framing, padding & zero silent truncation:**
   - Enforces exact 94-byte lines (accepting `\n` or `\r\n`, rejecting bare `\r`, blank lines, and non-94-byte lines) and exact blocking-factor `10` padding lines (`'9'` × 94).
@@ -55,12 +57,11 @@ pub fn roundtrip_payroll() -> blood_nacha.FileControl fails { blood_nacha.Error 
         discretionary_data: "",
         trace_number: "021000020000001",
         addenda: [
-            blood_nacha.AddendaRecord {
-                addenda_type: blood_nacha.AddendaTypeCode.PaymentRelated,
+            blood_nacha.AddendaRecord.PaymentRelated(blood_nacha.PaymentAddenda {
                 payment_related_info: "DECEMBER PAYROLL",
                 addenda_sequence_number: 1,
                 entry_detail_sequence_number: 1,
-            },
+            }),
         ],
     }
 
@@ -121,8 +122,8 @@ blood bench --samples 10 --min-ms 150
 
 | Benchmark | Sampled Median (`-O3`) | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| `blood_nacha.bench_encode_nacha_100_entries` | **5,608.7 ns/iter** | 5,767.9 ns/iter | 2.0 MiB | Validate + control hash/totals + encode 100 entries + 10 addenda (120 lines / 11.4 KiB; ~17.8M entries/sec) |
-| `blood_nacha.bench_parse_nacha_100_entries` | **7,585.4 ns/iter** | 7,917.7 ns/iter | 2.0 MiB | Full 120-line parse + ABA mod-10 + linkage + Type `8`/`9` control verification (~13.2M entries/sec) |
+| `blood_nacha.bench_encode_nacha_100_entries` | **5,669.6 ns/iter** | 5,886.3 ns/iter | 1.9 MiB | Validate + control hash/totals + encode 100 entries + 10 addenda (120 lines / 11.4 KiB; ~17.6M entries/sec) |
+| `blood_nacha.bench_parse_nacha_100_entries` | **7,624.0 ns/iter** | 7,992.9 ns/iter | 2.0 MiB | Full 120-line parse + ABA mod-10 + linkage + Type `8`/`9` control verification (~13.1M entries/sec) |
 
 ## Contributing & Security
 

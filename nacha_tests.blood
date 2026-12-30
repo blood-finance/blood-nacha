@@ -156,43 +156,67 @@ test "all NACHA enums roundtrip wire codes and reject invalid codes" {
     assert (try ServiceClass.parse("280")) == .Err(Error.InvalidServiceClass)
     assert (try ServiceClass.parse("")) == .Err(Error.InvalidServiceClass)
 
-    let secs: [SecCode; 10] = [
-        SecCode.Ppd, SecCode.Ccd, SecCode.Web, SecCode.Ctx, SecCode.Iat,
-        SecCode.Tel, SecCode.Arc, SecCode.Pop, SecCode.Rck, SecCode.Cor,
+    let secs: [SecCode; 8] = [
+        SecCode.Ppd, SecCode.Ccd, SecCode.Web, SecCode.Tel,
+        SecCode.Arc, SecCode.Pop, SecCode.Rck, SecCode.Cor,
     ]
-    let sec_codes: [str; 10] = ["PPD", "CCD", "WEB", "CTX", "IAT", "TEL", "ARC", "POP", "RCK", "COR"]
-    for i in 0..10 {
+    let sec_codes: [str; 8] = ["PPD", "CCD", "WEB", "TEL", "ARC", "POP", "RCK", "COR"]
+    for i in 0..8 {
         assert secs[i].code() == sec_codes[i]
         assert SecCode.parse(sec_codes[i])? == secs[i]
     }
+    assert SecCode.Ctx.code() == "CTX"
+    assert SecCode.Iat.code() == "IAT"
+    assert (try SecCode.parse("CTX")) == .Err(Error.UnsupportedSecCode)
+    assert (try SecCode.parse("IAT")) == .Err(Error.UnsupportedSecCode)
     assert (try SecCode.parse("XYZ")) == .Err(Error.InvalidSecCode)
     assert (try SecCode.parse("ppd")) == .Err(Error.InvalidSecCode)
 
-    let tcs: [TransactionCode; 12] = [
+    let tcs: [TransactionCode; 16] = [
+        TransactionCode.CheckingCreditReturnOrNoc,
         TransactionCode.CheckingCredit,
         TransactionCode.CheckingCreditPrenote,
         TransactionCode.CheckingCreditZeroDollar,
+        TransactionCode.CheckingDebitReturnOrNoc,
         TransactionCode.CheckingDebit,
         TransactionCode.CheckingDebitPrenote,
         TransactionCode.CheckingDebitZeroDollar,
+        TransactionCode.SavingsCreditReturnOrNoc,
         TransactionCode.SavingsCredit,
         TransactionCode.SavingsCreditPrenote,
         TransactionCode.SavingsCreditZeroDollar,
+        TransactionCode.SavingsDebitReturnOrNoc,
         TransactionCode.SavingsDebit,
         TransactionCode.SavingsDebitPrenote,
         TransactionCode.SavingsDebitZeroDollar,
     ]
-    let tc_codes: [str; 12] = ["22", "23", "24", "27", "28", "29", "32", "33", "34", "37", "38", "39"]
-    let tc_is_credit: [bool; 12] = [true, true, true, false, false, false, true, true, true, false, false, false]
-    let tc_zero_only: [bool; 12] = [false, true, true, false, true, true, false, true, true, false, true, true]
-    for i in 0..12 {
+    let tc_codes: [str; 16] = [
+        "21", "22", "23", "24",
+        "26", "27", "28", "29",
+        "31", "32", "33", "34",
+        "36", "37", "38", "39",
+    ]
+    let tc_is_credit: [bool; 16] = [
+        true, true, true, true,
+        false, false, false, false,
+        true, true, true, true,
+        false, false, false, false,
+    ]
+    let tc_zero_only: [bool; 16] = [
+        false, false, true, true,
+        false, false, true, true,
+        false, false, true, true,
+        false, false, true, true,
+    ]
+    for i in 0..16 {
         assert tcs[i].code() == tc_codes[i]
         assert TransactionCode.parse(tc_codes[i])? == tcs[i]
         assert tcs[i].is_credit() == tc_is_credit[i]
         assert tcs[i].is_debit() == !tc_is_credit[i]
         assert tcs[i].requires_zero_amount() == tc_zero_only[i]
     }
-    assert (try TransactionCode.parse("21")) == .Err(Error.InvalidTransactionCode)
+    assert (try TransactionCode.parse("20")) == .Err(Error.InvalidTransactionCode)
+    assert (try TransactionCode.parse("25")) == .Err(Error.InvalidTransactionCode)
     assert (try TransactionCode.parse("52")) == .Err(Error.InvalidTransactionCode)
 
     let ats: [AddendaTypeCode; 3] = [
@@ -206,6 +230,20 @@ test "all NACHA enums roundtrip wire codes and reject invalid codes" {
         assert AddendaTypeCode.parse(at_codes[i])? == ats[i]
     }
     assert (try AddendaTypeCode.parse("02")) == .Err(Error.InvalidAddendaType)
+
+    assert AddendaRecord.PaymentRelated(PaymentAddenda {
+        payment_related_info: "",
+        addenda_sequence_number: 1,
+        entry_detail_sequence_number: 1,
+    }).addenda_type() == AddendaTypeCode.PaymentRelated
+    assert AddendaRecord.NotificationOfChange(ReturnOrNocAddenda {
+        addenda_info: "",
+        trace_number: "021000020000001",
+    }).addenda_type() == AddendaTypeCode.NotificationOfChange
+    assert AddendaRecord.Return(ReturnOrNocAddenda {
+        addenda_info: "",
+        trace_number: "021000020000001",
+    }).addenda_type() == AddendaTypeCode.Return
 }
 
 // =============================================================================
@@ -223,18 +261,16 @@ test "golden multi-batch NACHA file roundtrips byte-for-byte with exact 94-byte 
         discretionary_data: "01",
         trace_number: make_trace("02100002", 1),
         addenda: [
-            AddendaRecord {
-                addenda_type: AddendaTypeCode.PaymentRelated,
+            AddendaRecord.PaymentRelated(PaymentAddenda {
                 payment_related_info: "RMR*IV*INV-2026-001**2500.75\\",
                 addenda_sequence_number: 1,
                 entry_detail_sequence_number: 1,
-            },
-            AddendaRecord {
-                addenda_type: AddendaTypeCode.PaymentRelated,
+            }),
+            AddendaRecord.PaymentRelated(PaymentAddenda {
                 payment_related_info: "NTE*PAY*DECEMBER PAYROLL",
                 addenda_sequence_number: 2,
                 entry_detail_sequence_number: 1,
-            },
+            }),
         ],
     }
     let e2: EntryDetail = EntryDetail {
@@ -268,7 +304,7 @@ test "golden multi-batch NACHA file roundtrips byte-for-byte with exact 94-byte 
     }
 
     let e3: EntryDetail = EntryDetail {
-        transaction_code: TransactionCode.CheckingDebit,
+        transaction_code: TransactionCode.CheckingDebitReturnOrNoc,
         rdfi_routing: "011000015",
         dfi_account_number: "777888999",
         amount_cents: 99_900,
@@ -277,12 +313,10 @@ test "golden multi-batch NACHA file roundtrips byte-for-byte with exact 94-byte 
         discretionary_data: "R ",
         trace_number: make_trace("02100002", 3),
         addenda: [
-            AddendaRecord {
-                addenda_type: AddendaTypeCode.Return,
-                payment_related_info: "R01021000020000003      01100001",
-                addenda_sequence_number: 0,
-                entry_detail_sequence_number: 3,
-            },
+            AddendaRecord.Return(ReturnOrNocAddenda {
+                addenda_info: "R01021000020000003      01100001",
+                trace_number: make_trace("02100002", 3),
+            }),
         ],
     }
     let b2: Batch = Batch {
@@ -628,33 +662,230 @@ test "service class and prenote zero-amount rules enforced on both encode and pa
 // 7. Addenda Linkage & Sequence Rules (05, 98, 99)
 // =============================================================================
 
-test "addenda linkage, 05 sequential numbering, and 98/99 NOC/Return rules enforced on encode and parse" {
-    // Valid NOC (98) with sequence 9999 (boundary)
+test "addenda linkage, 05 sequential numbering, and 98/99 15-digit trace layout enforced on encode and parse" {
+    // Exact 76-char NOC (98) payload + full 15-digit trace at positions 80..=94 (0-indexed 79..94)
+    let info76: str = "C01021000020000041      01100001CORRECTED-ACCOUNT-12345678901234567890123456"
+    assert info76.len() == 76
+    let noc_trace: str = "121000350000042"
     let noc_entry: EntryDetail = EntryDetail {
-        transaction_code: TransactionCode.CheckingCreditZeroDollar,
+        transaction_code: TransactionCode.CheckingCreditReturnOrNoc,
         rdfi_routing: "021000021",
         dfi_account_number: "123456",
         amount_cents: 0,
         individual_id: "ID1",
         individual_name: "NAME",
         discretionary_data: "",
-        trace_number: make_trace("02100002", 42),
+        trace_number: noc_trace.clone(),
         addenda: [
-            AddendaRecord {
-                addenda_type: AddendaTypeCode.NotificationOfChange,
-                payment_related_info: "C01CORRECTED ACCOUNT NUMBER",
-                addenda_sequence_number: MAX_ADDENDA_SEQ,
-                entry_detail_sequence_number: 42,
-            },
+            AddendaRecord.NotificationOfChange(ReturnOrNocAddenda {
+                addenda_info: info76.clone(),
+                trace_number: noc_trace.clone(),
+            }),
         ],
+    }
+    let cor_bh: BatchHeader = BatchHeader {
+        service_class: ServiceClass.CreditsOnly,
+        company_name: "ACME CORP",
+        company_discretionary_data: "",
+        company_id: "1234567890",
+        sec_code: SecCode.Cor,
+        company_entry_description: "NOC",
+        company_descriptive_date: "",
+        effective_entry_date: "261230",
+        settlement_date: "",
+        originator_status_code: "1",
+        odfi_id: "12100035",
+        batch_number: 1,
     }
     let noc_wire: str = encode_file(NachaFile {
         header: sample_header(),
-        batches: [Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [noc_entry], message_auth_code: "" }],
+        batches: [Batch { header: cor_bh, entries: [noc_entry.clone()], message_auth_code: "" }],
     })?
-    assert parse_file(noc_wire)?.file.batches[0].entries[0].addenda[0].addenda_type == AddendaTypeCode.NotificationOfChange
+    // Verify exact 94-byte wire layout of Type 798 record (line 3):
+    // pos 1='7', pos 2..3="98", pos 4..79=76-char info76, pos 80..94=15-digit trace
+    let a98_start: u64 = 3 * 95
+    assert noc_wire[a98_start..(a98_start + 3)] == "798"
+    assert noc_wire[(a98_start + 3)..(a98_start + 79)] == info76
+    assert noc_wire[(a98_start + 79)..(a98_start + 94)] == noc_trace
+    let parsed_noc: ParsedFile = parse_file(noc_wire)?
+    assert parsed_noc.file.batches[0].entries[0] == noc_entry
+    assert parsed_noc.file.batches[0].entries[0].addenda[0].addenda_type() == AddendaTypeCode.NotificationOfChange
 
-    // Encode errors: addenda_sequence_number > 9999, wrong entry_detail_sequence_number, bad 05 seq (0 or 2)
+    // Empty addenda_info on 98/99 is valid (kills min_len 0->1 mutant)
+    let empty_ret_entry: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.SavingsDebitReturnOrNoc,
+        rdfi_routing: "021000021",
+        dfi_account_number: "123456",
+        amount_cents: 5_000,
+        individual_id: "ID2",
+        individual_name: "NAME",
+        discretionary_data: "",
+        trace_number: "021000020000099",
+        addenda: [
+            AddendaRecord.Return(ReturnOrNocAddenda {
+                addenda_info: "",
+                trace_number: "021000020000099",
+            }),
+        ],
+    }
+    let empty_ret_wire: str = encode_file(NachaFile {
+        header: sample_header(),
+        batches: [Batch { header: sample_batch_header(ServiceClass.DebitsOnly, 1), entries: [empty_ret_entry.clone()], message_auth_code: "" }],
+    })?
+    assert parse_file(empty_ret_wire)?.file.batches[0].entries[0] == empty_ret_entry
+
+    // Parse-side Type 98 trace validation:
+    // 1. ODFI prefix mismatch (first 8 digits differ, last 7 match!) -> AddendaSequenceMismatch
+    assert (try parse_file(replace_slice(noc_wire, a98_start + 79, "021000020000042"))) == .Err(Error.AddendaSequenceMismatch)
+    // 2. Suffix mismatch -> AddendaSequenceMismatch
+    assert (try parse_file(replace_slice(noc_wire, a98_start + 79, "121000350000043"))) == .Err(Error.AddendaSequenceMismatch)
+    // 3. Non-digit in 15-digit trace (pos 80 = idx 79) -> InvalidField
+    assert (try parse_file(replace_byte(noc_wire, a98_start + 79, 'X'))) == .Err(Error.InvalidField)
+
+    // Parse-side Type 99 trace validation (ODFI prefix mismatch + non-digit)
+    let a99_start: u64 = 3 * 95
+    assert (try parse_file(replace_slice(empty_ret_wire, a99_start + 79, "121000350000099"))) == .Err(Error.AddendaSequenceMismatch)
+    assert (try parse_file(replace_byte(empty_ret_wire, a99_start + 93, 'A'))) == .Err(Error.InvalidField)
+
+    // Real ACH Return (799) batch with all 4 return/NOC transaction codes (21, 26, 31, 36) carrying returned amounts
+    let ret_entries: Vec<EntryDetail> = [
+        EntryDetail {
+            transaction_code: TransactionCode.CheckingCreditReturnOrNoc,
+            rdfi_routing: "021000021",
+            dfi_account_number: "CHK-CR-01",
+            amount_cents: 12_345,
+            individual_id: "R-21",
+            individual_name: "ALICE",
+            discretionary_data: "",
+            trace_number: "011000010000001",
+            addenda: [AddendaRecord.Return(ReturnOrNocAddenda {
+                addenda_info: "R03021000020000001      02100002NO ACCOUNT",
+                trace_number: "011000010000001",
+            })],
+        },
+        EntryDetail {
+            transaction_code: TransactionCode.CheckingDebitReturnOrNoc,
+            rdfi_routing: "121000358",
+            dfi_account_number: "CHK-DB-02",
+            amount_cents: 23_456,
+            individual_id: "R-26",
+            individual_name: "BOB",
+            discretionary_data: "",
+            trace_number: "011000010000002",
+            addenda: [AddendaRecord.Return(ReturnOrNocAddenda {
+                addenda_info: "R01021000020000002      12100035INSUFFICIENT FUNDS",
+                trace_number: "011000010000002",
+            })],
+        },
+        EntryDetail {
+            transaction_code: TransactionCode.SavingsCreditReturnOrNoc,
+            rdfi_routing: "121042882",
+            dfi_account_number: "SAV-CR-03",
+            amount_cents: 34_567,
+            individual_id: "R-31",
+            individual_name: "CAROL",
+            discretionary_data: "",
+            trace_number: "011000010000003",
+            addenda: [AddendaRecord.Return(ReturnOrNocAddenda {
+                addenda_info: "R02021000020000003      12104288ACCOUNT CLOSED",
+                trace_number: "011000010000003",
+            })],
+        },
+        EntryDetail {
+            transaction_code: TransactionCode.SavingsDebitReturnOrNoc,
+            rdfi_routing: "011000015",
+            dfi_account_number: "SAV-DB-04",
+            amount_cents: 45_678,
+            individual_id: "R-36",
+            individual_name: "DAVE",
+            discretionary_data: "",
+            trace_number: "011000010000004",
+            addenda: [AddendaRecord.Return(ReturnOrNocAddenda {
+                addenda_info: "R10021000020000004      01100001UNAUTHORIZED",
+                trace_number: "011000010000004",
+            })],
+        },
+    ]
+    let ret_file: NachaFile = NachaFile {
+        header: sample_header(),
+        batches: [Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: ret_entries, message_auth_code: "" }],
+    }
+    let ret_wire: str = encode_file(ret_file)?
+    let parsed_ret: ParsedFile = parse_file(ret_wire)?
+    assert parsed_ret.file == ret_file
+    assert parsed_ret.file_control.total_credit_cents == 12_345 + 34_567
+    assert parsed_ret.file_control.total_debit_cents == 23_456 + 45_678
+
+    // Encode errors for Type 98/99: 77-char addenda_info (FieldTooLong), bad trace len/chars (InvalidField), trace mismatch (AddendaSequenceMismatch)
+    let info77: str = "C01021000020000041      01100001CORRECTED-ACCOUNT-123456789012345678901234567"
+    assert info77.len() == 77
+    let bad_98_len: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingCreditReturnOrNoc,
+        rdfi_routing: "021000021",
+        dfi_account_number: "123456",
+        amount_cents: 0,
+        individual_id: "",
+        individual_name: "",
+        discretionary_data: "",
+        trace_number: "021000020000001",
+        addenda: [AddendaRecord.NotificationOfChange(ReturnOrNocAddenda { addenda_info: info77, trace_number: "021000020000001" })],
+    }
+    assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [bad_98_len], message_auth_code: "" })) == .Err(Error.FieldTooLong)
+
+    let bad_99_trace_short: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingDebitReturnOrNoc,
+        rdfi_routing: "021000021",
+        dfi_account_number: "123456",
+        amount_cents: 100,
+        individual_id: "",
+        individual_name: "",
+        discretionary_data: "",
+        trace_number: "021000020000001",
+        addenda: [AddendaRecord.Return(ReturnOrNocAddenda { addenda_info: "R01", trace_number: "02100002000001" })],
+    }
+    assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [bad_99_trace_short], message_auth_code: "" })) == .Err(Error.InvalidField)
+
+    let bad_99_trace_long: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingDebitReturnOrNoc,
+        rdfi_routing: "021000021",
+        dfi_account_number: "123456",
+        amount_cents: 100,
+        individual_id: "",
+        individual_name: "",
+        discretionary_data: "",
+        trace_number: "021000020000001",
+        addenda: [AddendaRecord.Return(ReturnOrNocAddenda { addenda_info: "R01", trace_number: "0210000200000010" })],
+    }
+    assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [bad_99_trace_long], message_auth_code: "" })) == .Err(Error.InvalidField)
+
+    let bad_99_trace_alpha: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingDebitReturnOrNoc,
+        rdfi_routing: "021000021",
+        dfi_account_number: "123456",
+        amount_cents: 100,
+        individual_id: "",
+        individual_name: "",
+        discretionary_data: "",
+        trace_number: "021000020000001",
+        addenda: [AddendaRecord.Return(ReturnOrNocAddenda { addenda_info: "R01", trace_number: "02100002000000A" })],
+    }
+    assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [bad_99_trace_alpha], message_auth_code: "" })) == .Err(Error.InvalidField)
+
+    // Mismatched 15-digit trace (prefix differs even though last 7 match!) -> AddendaSequenceMismatch on encode
+    let bad_98_trace_mismatch: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingCreditReturnOrNoc,
+        rdfi_routing: "021000021",
+        dfi_account_number: "123456",
+        amount_cents: 0,
+        individual_id: "",
+        individual_name: "",
+        discretionary_data: "",
+        trace_number: "021000020000001",
+        addenda: [AddendaRecord.NotificationOfChange(ReturnOrNocAddenda { addenda_info: "C01", trace_number: "121000350000001" })],
+    }
+    assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [bad_98_trace_mismatch], message_auth_code: "" })) == .Err(Error.AddendaSequenceMismatch)
+
+    // Encode errors for Type 05: addenda_sequence_number > 9999, wrong entry_detail_sequence_number, bad 05 seq (0 or 2)
     let bad_seq_overflow: EntryDetail = EntryDetail {
         transaction_code: TransactionCode.CheckingCredit,
         rdfi_routing: "021000021",
@@ -664,7 +895,7 @@ test "addenda linkage, 05 sequential numbering, and 98/99 NOC/Return rules enfor
         individual_name: "",
         discretionary_data: "",
         trace_number: make_trace("02100002", 1),
-        addenda: [AddendaRecord { addenda_type: AddendaTypeCode.Return, payment_related_info: "R01", addenda_sequence_number: 10_000, entry_detail_sequence_number: 1 }],
+        addenda: [AddendaRecord.PaymentRelated(PaymentAddenda { payment_related_info: "INFO", addenda_sequence_number: 10_000, entry_detail_sequence_number: 1 })],
     }
     assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [bad_seq_overflow], message_auth_code: "" })) == .Err(Error.FieldTooLong)
 
@@ -677,7 +908,7 @@ test "addenda linkage, 05 sequential numbering, and 98/99 NOC/Return rules enfor
         individual_name: "",
         discretionary_data: "",
         trace_number: make_trace("02100002", 1),
-        addenda: [AddendaRecord { addenda_type: AddendaTypeCode.PaymentRelated, payment_related_info: "INFO", addenda_sequence_number: 1, entry_detail_sequence_number: 2 }],
+        addenda: [AddendaRecord.PaymentRelated(PaymentAddenda { payment_related_info: "INFO", addenda_sequence_number: 1, entry_detail_sequence_number: 2 })],
     }
     assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [bad_trace_link], message_auth_code: "" })) == .Err(Error.AddendaSequenceMismatch)
 
@@ -690,9 +921,23 @@ test "addenda linkage, 05 sequential numbering, and 98/99 NOC/Return rules enfor
         individual_name: "",
         discretionary_data: "",
         trace_number: make_trace("02100002", 1),
-        addenda: [AddendaRecord { addenda_type: AddendaTypeCode.PaymentRelated, payment_related_info: "INFO", addenda_sequence_number: 2, entry_detail_sequence_number: 1 }],
+        addenda: [AddendaRecord.PaymentRelated(PaymentAddenda { payment_related_info: "INFO", addenda_sequence_number: 2, entry_detail_sequence_number: 1 })],
     }
     assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [bad_05_seq], message_auth_code: "" })) == .Err(Error.AddendaSequenceMismatch)
+
+    // Exact MAX_ADDENDA_SEQ (9999) as first 05 addenda fails AddendaSequenceMismatch (NOT FieldTooLong)
+    let bad_05_max_seq: EntryDetail = EntryDetail {
+        transaction_code: TransactionCode.CheckingCredit,
+        rdfi_routing: "021000021",
+        dfi_account_number: "123456",
+        amount_cents: 100,
+        individual_id: "",
+        individual_name: "",
+        discretionary_data: "",
+        trace_number: make_trace("02100002", 1),
+        addenda: [AddendaRecord.PaymentRelated(PaymentAddenda { payment_related_info: "INFO", addenda_sequence_number: MAX_ADDENDA_SEQ, entry_detail_sequence_number: 1 })],
+    }
+    assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [bad_05_max_seq], message_auth_code: "" })) == .Err(Error.AddendaSequenceMismatch)
 
     // Parse-side addenda linkage errors
     let two_entries_wire: str = encode_file(NachaFile {
@@ -724,8 +969,8 @@ test "addenda linkage, 05 sequential numbering, and 98/99 NOC/Return rules enfor
         discretionary_data: "",
         trace_number: make_trace("02100002", 7),
         addenda: [
-            AddendaRecord { addenda_type: AddendaTypeCode.PaymentRelated, payment_related_info: "FIRST", addenda_sequence_number: 1, entry_detail_sequence_number: 7 },
-            AddendaRecord { addenda_type: AddendaTypeCode.PaymentRelated, payment_related_info: "SECOND", addenda_sequence_number: 2, entry_detail_sequence_number: 7 },
+            AddendaRecord.PaymentRelated(PaymentAddenda { payment_related_info: "FIRST", addenda_sequence_number: 1, entry_detail_sequence_number: 7 }),
+            AddendaRecord.PaymentRelated(PaymentAddenda { payment_related_info: "SECOND", addenda_sequence_number: 2, entry_detail_sequence_number: 7 }),
         ],
     }
     let add_wire: str = encode_file(NachaFile {
@@ -744,6 +989,60 @@ test "addenda linkage, 05 sequential numbering, and 98/99 NOC/Return rules enfor
     orphan_buf.push_str(add_wire[(3 * 95)..(4 * 95)]) // Type 7 directly after BH!
     orphan_buf.push_str(add_wire[(5 * 95)..add_wire.len()])
     assert (try parse_file(orphan_buf.to_str() ?? "")) == .Err(Error.UnexpectedAddenda)
+}
+
+test "IAT and CTX batch headers are cleanly rejected with UnsupportedSecCode on both encode and parse" {
+    let ctx_bh: BatchHeader = BatchHeader {
+        service_class: ServiceClass.Mixed,
+        company_name: "ACME CORP",
+        company_discretionary_data: "",
+        company_id: "1234567890",
+        sec_code: SecCode.Ctx,
+        company_entry_description: "PAYMENT",
+        company_descriptive_date: "",
+        effective_entry_date: "261230",
+        settlement_date: "",
+        originator_status_code: "1",
+        odfi_id: "02100002",
+        batch_number: 1,
+    }
+    assert (try compute_batch_control(Batch { header: ctx_bh.clone(), entries: [], message_auth_code: "" })) == .Err(Error.UnsupportedSecCode)
+    assert (try encode_file(NachaFile {
+        header: sample_header(),
+        batches: [Batch { header: ctx_bh, entries: [], message_auth_code: "" }],
+    })) == .Err(Error.UnsupportedSecCode)
+
+    let iat_bh: BatchHeader = BatchHeader {
+        service_class: ServiceClass.CreditsOnly,
+        company_name: "ACME INTL",
+        company_discretionary_data: "",
+        company_id: "1234567890",
+        sec_code: SecCode.Iat,
+        company_entry_description: "XFER",
+        company_descriptive_date: "",
+        effective_entry_date: "261230",
+        settlement_date: "",
+        originator_status_code: "1",
+        odfi_id: "02100002",
+        batch_number: 1,
+    }
+    assert (try compute_batch_control(Batch { header: iat_bh.clone(), entries: [], message_auth_code: "" })) == .Err(Error.UnsupportedSecCode)
+    assert (try encode_file(NachaFile {
+        header: sample_header(),
+        batches: [Batch { header: iat_bh, entries: [], message_auth_code: "" }],
+    })) == .Err(Error.UnsupportedSecCode)
+
+    // Parse-side rejection: mutate a valid wire batch header's SEC code (line 1, pos 50..53) to "CTX" and "IAT".
+    let base: str = encode_file(NachaFile {
+        header: sample_header(),
+        batches: [Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [], message_auth_code: "" }],
+    })?
+    assert (try parse_file(replace_slice(base, 95 + 50, "CTX"))) == .Err(Error.UnsupportedSecCode)
+    assert (try parse_file(replace_slice(base, 95 + 50, "IAT"))) == .Err(Error.UnsupportedSecCode)
+    // Authentic NACHA IAT Batch Header carries 16 blank spaces in positions 5..=20 (IAT Indicator):
+    // MUST still report UnsupportedSecCode (not InvalidField for blank company_name)!
+    let iat_blank_indicator: str = replace_slice(replace_slice(base, 95 + 4, "                "), 95 + 50, "IAT")
+    assert (try parse_file(iat_blank_indicator)) == .Err(Error.UnsupportedSecCode)
 }
 
 // =============================================================================
@@ -1190,7 +1489,7 @@ test "strict field validation enforces lengths, dates, times, and printable ASCI
         individual_name: "",
         discretionary_data: "",
         trace_number: make_trace("02100002", 1),
-        addenda: [AddendaRecord { addenda_type: AddendaTypeCode.PaymentRelated, payment_related_info: info81, addenda_sequence_number: 1, entry_detail_sequence_number: 1 }],
+        addenda: [AddendaRecord.PaymentRelated(PaymentAddenda { payment_related_info: info81, addenda_sequence_number: 1, entry_detail_sequence_number: 1 })],
     }
     assert (try compute_batch_control(Batch { header: sample_batch_header(ServiceClass.Mixed, 1), entries: [e_long_add], message_auth_code: "" })) == .Err(Error.FieldTooLong)
 }
@@ -1233,18 +1532,22 @@ priv fn random_ascii_word(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
 }
 
 test "seeded fuzz: roundtrip, differential control oracle, byte mutation, and raw parser never trap" (seed: u64, mut t: std.Tape) {
-    let secs: [SecCode; 10] = [
-        SecCode.Ppd, SecCode.Ccd, SecCode.Web, SecCode.Ctx, SecCode.Iat,
-        SecCode.Tel, SecCode.Arc, SecCode.Pop, SecCode.Rck, SecCode.Cor,
+    let secs: [SecCode; 8] = [
+        SecCode.Ppd, SecCode.Ccd, SecCode.Web, SecCode.Tel,
+        SecCode.Arc, SecCode.Pop, SecCode.Rck, SecCode.Cor,
     ]
-    let credit_tcs: [TransactionCode; 4] = [
+    let credit_tcs: [TransactionCode; 6] = [
+        TransactionCode.CheckingCreditReturnOrNoc,
         TransactionCode.CheckingCredit,
+        TransactionCode.SavingsCreditReturnOrNoc,
         TransactionCode.SavingsCredit,
         TransactionCode.CheckingCreditPrenote,
         TransactionCode.SavingsCreditZeroDollar,
     ]
-    let debit_tcs: [TransactionCode; 4] = [
+    let debit_tcs: [TransactionCode; 6] = [
+        TransactionCode.CheckingDebitReturnOrNoc,
         TransactionCode.CheckingDebit,
+        TransactionCode.SavingsDebitReturnOrNoc,
         TransactionCode.SavingsDebit,
         TransactionCode.CheckingDebitPrenote,
         TransactionCode.SavingsDebitZeroDollar,
@@ -1299,22 +1602,40 @@ test "seeded fuzz: roundtrip, differential control oracle, byte mutation, and ra
                     .Mixed => t.pick(2) == 0
                 }
                 let tc: TransactionCode = if is_cr {
-                    credit_tcs[t.pick(4)]
+                    credit_tcs[t.pick(6)]
                 } else {
-                    debit_tcs[t.pick(4)]
+                    debit_tcs[t.pick(6)]
                 }
                 let amt: u64 = if tc.requires_zero_amount() { 0 } else { t.pick(500_000) }
                 let (aba, rdfi_num) = random_aba(mut t)
                 let seq: u64 = ei + 1
+                let entry_trace: str = make_trace("02100002", seq)
                 let addenda: Vec<AddendaRecord> = []
-                let num_add: u64 = t.pick(3)
-                for ai in 0..num_add {
-                    addenda.push(AddendaRecord {
-                        addenda_type: AddendaTypeCode.PaymentRelated,
-                        payment_related_info: random_ascii_word(mut t, 0, 40),
-                        addenda_sequence_number: ai + 1,
-                        entry_detail_sequence_number: seq,
-                    })
+                let add_kind: u64 = t.pick(4)
+                let num_add: u64 = if add_kind == 0 {
+                    0
+                } else if add_kind == 1 {
+                    let k: u64 = 1 + t.pick(2)
+                    for ai in 0..k {
+                        addenda.push(AddendaRecord.PaymentRelated(PaymentAddenda {
+                            payment_related_info: random_ascii_word(mut t, 0, 40),
+                            addenda_sequence_number: ai + 1,
+                            entry_detail_sequence_number: seq,
+                        }))
+                    }
+                    k
+                } else if add_kind == 2 {
+                    addenda.push(AddendaRecord.NotificationOfChange(ReturnOrNocAddenda {
+                        addenda_info: random_ascii_word(mut t, 0, 76),
+                        trace_number: entry_trace.clone(),
+                    }))
+                    1
+                } else {
+                    addenda.push(AddendaRecord.Return(ReturnOrNocAddenda {
+                        addenda_info: random_ascii_word(mut t, 0, 76),
+                        trace_number: entry_trace.clone(),
+                    }))
+                    1
                 }
                 entries.push(EntryDetail {
                     transaction_code: tc,
@@ -1324,7 +1645,7 @@ test "seeded fuzz: roundtrip, differential control oracle, byte mutation, and ra
                     individual_id: random_ascii_word(mut t, 0, 15),
                     individual_name: random_ascii_word(mut t, 0, 22),
                     discretionary_data: random_ascii_word(mut t, 0, 2),
-                    trace_number: make_trace("02100002", seq),
+                    trace_number: entry_trace,
                     addenda,
                 })
                 oracle_b_ea += 1 + num_add
@@ -1342,7 +1663,7 @@ test "seeded fuzz: roundtrip, differential control oracle, byte mutation, and ra
                     company_name: random_ascii_word(mut t, 1, 16),
                     company_discretionary_data: random_ascii_word(mut t, 0, 20),
                     company_id: random_ascii_word(mut t, 1, 10),
-                    sec_code: secs[t.pick(10)],
+                    sec_code: secs[t.pick(8)],
                     company_entry_description: random_ascii_word(mut t, 1, 10),
                     company_descriptive_date: random_ascii_word(mut t, 0, 6),
                     effective_entry_date: "261230",
